@@ -1,0 +1,20 @@
+# RockBase NM-CYD-C5 standalone viewer. Load after sdkconfig.defaults.esp32c5:
+#   -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32c5;sdkconfig.defaults.cyd" -DESP_SDR_CYD=ON
+#
+# ESP32-C5-WROOM-1-N16R8: 16 MB flash. The app gets the 4 MB factory slot of
+# partitions.csv; NVS keeps the settings and the touch calibration.
+# CONFIG_ESPTOOLPY_FLASHSIZE_2MB is not set
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Screenshots go to the SD card's /screenshots folder: FAT long file names.
+CONFIG_FATFS_LFN_HEAP=y
+
+# No serial I/Q protocol in this build; logs still go to the USB console.
+# CONFIG_ESP_SDR_UART_ENABLED is not set
+
+# The module's 8 MB PSRAM holds the big UI buffers (waterfall, app state), so
+# internal SRAM stays free for Wi-Fi: the RF dump owns a 128 KB bank of it.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y

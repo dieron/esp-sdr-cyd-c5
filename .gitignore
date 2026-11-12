@@ -1,0 +1,5 @@
+firmware/
+backup/
+screenshots/
+*.pyc
+__pycache__/

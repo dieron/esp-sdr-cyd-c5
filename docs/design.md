@@ -1,0 +1,113 @@
+# Design
+
+How the NM-CYD-C5 front end is put together. Files are under `src/main/cyd/`
+(the patch adds them to esp-sdr as `main/cyd/`).
+
+## Start-up
+
+`app_main` (in esp-sdr's `main/families/c5_c6_c61/receiver.c`, CYD branch):
+
+1. Initialise NVS (settings and touch calibration).
+2. `cyd_early_init()`: load settings, bring up the display, touch and BOOT key,
+   and show the splash screen, so a radio failure would still be visible.
+3. Start Wi-Fi in promiscuous mode with no storage, then `prepare_rx()`.
+4. `cyd_app_run()`: DSP tables, restore the last view, calibrate the touch
+   panel if it never has been, then the main loop.
+
+## Receiver API (`sdr_rx.h`)
+
+The patch splits esp-sdr's capture into `acquire_raw()`, which returns a status
+instead of replying on the serial port, and adds:
+
+| Function | Purpose |
+| --- | --- |
+| `sdr_tune(mhz)` | Retune and recalibrate the DC tables |
+| `sdr_gain_set(manual, code)`, `sdr_gain_max()` | Fixed gain index or hardware AGC |
+| `sdr_bandwidth(mhz)` | Analog filter; switches the C5's narrow/wide PHY mode when needed |
+| `sdr_capture(n, rate, &samples, &us)` | One snapshot of raw 32-bit words: I in bits 0–9, −Q in bits 10–19 |
+
+The serial command handler stays compiled (reachable through
+`cyd_serial_command`) so esp-sdr's protocol code builds unchanged; the linker
+drops it.
+
+## Main loop
+
+Each pass:
+
+1. Read the touch panel and update the gesture state.
+2. Poll the BOOT key.
+3. Retune if the target frequency has settled (120 ms after the last change,
+   or every 300 ms while dragging).
+4. Unless paused: wait for the display DMA to finish, capture, compute the
+   spectrum, update the scale, traces and waterfall. In SWEEP mode, take as
+   many 40 MHz steps as fit in about 60 ms.
+5. Draw the frame.
+6. Save settings 3 s after the last change.
+
+## DSP
+
+Everything per frame is integer arithmetic (the C5 has no FPU).
+
+* Remove the DC mean, apply a Q15 Hann window, scale the 10-bit samples to
+  full 16-bit range (`(x * w) >> 9`, as esp-sdr's own spectrum code does).
+* 1024-point complex FFT with esp-dsp's `dsps_fft2r_sc16` (it halves the data
+  at every stage, so the output is divided by N), then bit reversal.
+* Sum `re² + im²` over all FFTs of the snapshot (15 at 16,380 samples) in
+  64-bit bins, and notch the five bins around DC.
+* Each of the 320 screen columns takes the strongest of its 3–4 bins.
+* Levels are quarter-dB integers: `40·log10(p)` from the bit length plus a
+  256-entry log2 table, minus 337 (a full-scale tone after the 1/N FFT), which
+  gives dBFS.
+* Noise floor: the lower quartile of the middle half of the columns (the
+  analog filter rolls off the edges of an 80 MHz span), smoothed. The scale's
+  bottom sits 10 dB below it, plus the user's reference offset.
+* Waterfall rows average linear power over 1, 3 or 8 frames (WF speed) and
+  store half-dB level codes, not colours, so changing the reference recolours
+  the whole history.
+
+## Panning and zooming
+
+The view (left edge and width in kHz) follows the *target* frequency, so the
+axis, channel markers and marker move with the finger at once. The data is
+drawn shifted by `(target − tuned) × 320 / span` columns until the radio
+retunes. On a retune the waterfall rows, peak trace and current spectrum
+slide by the same number of columns instead of being cleared, so the history
+stays lined up while you pan. Span, band and gain changes clear it.
+
+## Display
+
+`cyd_display.c` drives the ST7789 with everything (commands and pixel data)
+queued on the SPI master. DC comes from each transaction's user field, set
+with an IRAM-safe register write in the pre-transfer callback. The frame is
+rendered row by row into two 16-row strips that ping-pong: the CPU fills one
+while DMA sends the other.
+
+The status bar, axis and toolbar are drawn only when their content changes:
+a hash of the text and rectangles over each band is compared with the last
+frame's. The spectrum and waterfall are drawn every frame.
+
+The bus is shared with the touch controller and the SD card, so both wait for
+the display queue to drain (`lcd_wait_idle()`), and so does every capture and
+every NVS write (the SPI interrupt must not run while the flash cache is off).
+
+## UI model
+
+Each frame rebuilds three lists: text items, rectangles and hit targets.
+Rendering draws the base layer (status, spectrum, axis, waterfall, toolbar),
+then the rectangles, then the text. Overlays (popups, preset list, keypad,
+help) are just more rectangles, text and hit targets on top. Touch hits are
+resolved against the latest frame's targets, topmost first.
+
+Gestures: a press must be seen on two polls in a row to start, and a release
+on two polls to end (resistive panels flicker at the edges of a touch). A
+move of 7 px picks the gesture by direction and by where the press started:
+horizontal = pan, vertical on the spectrum = reference level, vertical on the
+waterfall = zoom (every 28 px is one step). A press that doesn't move is a tap,
+or a long press after 650 ms.
+
+## Memory
+
+Static RAM ends at about `0x4081D900`, below the RF dump bank at `0x40820000`.
+At run time about 44 KB of internal heap stays free. In PSRAM: the app state
+(about 20 KB) and the waterfall (320 × 88 bytes). In internal RAM: the two DMA
+strips (2 × 10 KB) and the FFT buffers.
