@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 (2026-11-14)
+
+* **Plugins:** LIST has a TOOLS tab of specialised screens that take over
+  the radio and the screen (`cyd_plugin.h`).
+* **FPV VIDEO**, the first plugin: finds analog 5.8 GHz video transmitters.
+  It sweeps 5340–5960 MHz and fills the table of bands A, B, E, F, R and L,
+  then checks strong channels for PAL or NTSC line sync. Other signals get
+  labelled FM carrier, digital-looking or bursty. WATCH rebuilds the picture
+  line by line, and SCOPE shows the demodulated lines. SIM adds a simulated
+  PAL transmitter on R1 for testing without one.
+* Detector host tests (`lab/`): a C simulator and an independent numpy signal
+  generator.
+* `sdr_scratch()`: 64 KB of fast scratch RAM in the RF dump bank between
+  captures.
+
 ## 0.1.0 (2026-11-11)
 
 First version, running on an NM-CYD-C5 (ESP32-C5HR8 rev 1.0).

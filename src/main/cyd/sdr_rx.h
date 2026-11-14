@@ -30,6 +30,12 @@ void sdr_bandwidth(unsigned mhz);
  * 10-bit). The buffer is reused by the next capture. */
 sdr_status_t sdr_capture(unsigned n, unsigned rate_code, const uint32_t **samples, uint32_t *elapsed_us);
 
+/* Scratch RAM for the front end: the lower half of the RF dump bank, which the
+ * dump itself never writes. Fast internal SRAM, but only valid between
+ * captures: the modem owns the whole bank while sdr_capture() runs. */
+#define SDR_SCRATCH_BYTES 65536u
+void *sdr_scratch(void);
+
 /* Provided by main/cyd/cyd_app.c */
 void cyd_early_init(void);
 void cyd_app_run(void);

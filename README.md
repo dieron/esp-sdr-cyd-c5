@@ -60,6 +60,50 @@ calibration.
 
 Settings and the touch calibration survive power cycles (NVS).
 
+## Tools (plugins)
+
+LIST → **TOOLS** opens specialised screens that take over the radio and the
+screen. **< BACK** in the status bar returns to the spectrum. BOOT still
+pauses and takes screenshots.
+
+### FPV VIDEO: find and watch analog 5.8 GHz video
+
+Analog FPV video transmitters (drones, FPV cameras) send a PAL or NTSC
+picture as FM on one of 48 standard channels. A Wi-Fi chip has no way to see
+them, but its raw samples are enough to find them, tell PAL from NTSC, and
+rebuild their picture in greyscale.
+
+**SCAN** sweeps 5340–5960 MHz (16 × 40 MHz) and shows:
+
+* a spectrum of the whole range;
+* the channel table of bands A, B, E, F, R and L, each cell coloured by its
+  level above the noise. Channels above 5850 MHz are shown in yellow: ESP-SDR
+  has not confirmed reception there on a C5.
+
+Channels that stand out are captured on their own at 20 MS/s and
+FM-demodulated. If the line sync (every 64 µs for PAL, 63.56 µs for NTSC) is
+there, the cell reads **PAL** or **NTSC**. Otherwise it is labelled by its
+envelope: **FM** (a steady carrier without video sync), **DIG** (continuous
+and noise-like, possibly a digital video link) or **PKT** (bursts: Wi-Fi and
+other packet radios). A transmitter on the next channel also shows video
+sync; it is only labelled on the channel nearest its carrier.
+
+Tap a channel to **WATCH** it. Each 16,380-sample snapshot holds about 12
+video lines; they are placed into the picture by capture time and
+re-anchored whenever a snapshot catches the vertical sync. A still scene
+builds up in about a second; motion shows as a mix of old and new lines.
+Around the picture: level, lines per second, field syncs seen, carrier
+offset, sync polarity, envelope and duty. **SCOPE** shows two demodulated
+lines with the sync, blanking and white levels. **±1M** fine-tunes, **CLEAR**
+restarts the picture.
+
+**SIM** adds a simulated PAL transmitter on R1 (5658 MHz) to the real
+captures (real noise and Wi-Fi stay in), so the whole path can be seen
+working without a transmitter. The screen says SIM / SIMULATED while it is
+on.
+
+How it works and how it was tested: [docs/fpv-video.md](docs/fpv-video.md).
+
 ## Frequency coverage
 
 The radio accepts any 100–6000 MHz, but its PLL only locks in parts of that
@@ -151,6 +195,10 @@ idf.py -B build-cyd -DIDF_TARGET=esp32c5 -DSDKCONFIG=build-cyd/sdkconfig \
   -DESP_SDR_CYD=ON build
 ```
 
+The video detector (`fpv_dsp.c`) is plain C and has host tests:
+`sh lab/run_fpv_tests.sh <path to main/cyd>` in WSL or Linux (gcc), and
+`lab/fpv_synth.py` makes independent test signals (numpy, scipy, Pillow).
+
 `patches/esp-sdr-cyd-c5.patch` is the source of truth; `src/` is a read-only
 copy of the new files for browsing. How the pieces fit together is in
 [docs/design.md](docs/design.md), the board details in
@@ -164,8 +212,15 @@ copy of the new files for browsing. How the pieces fit together is in
   in place; about 20 fps with no capture errors.
 * Measured per frame: capture 3–4 ms, DSP 18.6 ms, drawing 23 ms at 40 MHz SPI.
   Retuning takes 8 ms at 2.4 GHz and 31 ms at 5 GHz.
-* The band sweep, screenshots and the 80 MHz display clock still need a
-  check on hardware.
+* **FPV VIDEO** (2026-11-14): with SIM on, R1 locks as PAL on every
+  snapshot on the board (about 27 snapshots/s, 300 picture lines/s, the
+  transmitter's +25 ppm line clock measured as 64.0015 µs) and the test
+  picture builds up; the next channel (E3) and the untested top channels
+  are not mislabelled. Detection of a **real** analog transmitter has not
+  been tried yet (none was at hand): it is proven only on simulated PAL/NTSC
+  video, on the PC and on the board.
+* The band sweep and the 80 MHz display clock still need a check on
+  hardware.
 * This build only receives. Transmitting in most of these bands needs a
   licence.
 

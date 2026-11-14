@@ -29,13 +29,14 @@
 
 #include "cyd_display.h"
 #include "cyd_font.h"
+#include "cyd_plugin.h"
 #include "cyd_sd.h"
 #include "cyd_touch.h"
 #include "sdr_rx.h"
 
 static const char *TAG = "cyd";
 
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 
 /* ---------- layout (landscape 320x240) ---------- */
 #define W        LCD_WIDTH
@@ -143,7 +144,12 @@ static const preset_t presets[] = {
     {2140, 0, "LTE B1 DL", "UNTESTED ON C5", 2},
 };
 #define PRESET_COUNT (int)(sizeof(presets) / sizeof(presets[0]))
-static const char *group_names[] = {"2.4 GHZ", "5 GHZ", "CELL+MORE"};
+static const char *group_names[] = {"2.4 GHZ", "5 GHZ", "CELL+MORE", "TOOLS"};
+#define GROUPS 4
+#define GROUP_TOOLS 3
+
+static const plugin_t *const plugins[] = {&plugin_fpv};
+#define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 
 static const unsigned range_choices[] = {40, 65, 90};
 static const unsigned wf_avg_choices[] = {1, 3, 8};
@@ -204,7 +210,10 @@ enum {
     HIT_REF = 601,     /* status bar: middle (reset reference level) */
     HIT_RUN = 602,     /* status bar: right (pause) */
     HIT_CLOSE = 603,   /* overlay close */
+    HIT_BACK = 604,    /* status bar: leave a plugin */
     HIT_PLOT = 700,    /* spectrum / waterfall */
+    HIT_PLUG = 800,    /* + plugin hit id (0..99) */
+    HIT_PLUGLIST = 900 /* + plugin index in the TOOLS tab */
 };
 
 typedef struct {
@@ -243,6 +252,9 @@ typedef struct {
     uint8_t tick[W];   /* axis ticks: 1 minor, 2 labelled */
     int64_t view_lo_khz, view_span_khz;
     int shift_px; /* data column = screen column + shift (pan preview) */
+    /* plugin owning the screen and the radio, or NULL */
+    const plugin_t *plugin;
+    int plug_bw;
     /* UI */
     overlay_t overlay;
     popup_t pop;
@@ -291,6 +303,7 @@ static int64_t now_ms(void) {
 
 /* ---------- colours ---------- */
 
+ui_colours_t ui_col;
 static uint16_t c_bg, c_status, c_grid, c_marker, c_major, c_centre, c_fill, c_line, c_peak, c_text, c_dim, c_warn,
     c_accent, c_chan, c_panel, c_panel_hi, c_button, c_button_on, c_border, c_mkr, c_tool;
 
@@ -316,6 +329,8 @@ static void colours_init(void) {
     c_border = lcd_rgb(60, 72, 96);
     c_mkr = lcd_rgb(255, 255, 255);
     c_tool = lcd_rgb(10, 12, 20);
+    ui_col = (ui_colours_t){c_bg,  c_status, c_grid,     c_text,   c_dim,       c_warn,   c_accent, c_peak, c_line,
+                            c_fill, c_panel, c_panel_hi, c_button, c_button_on, c_border, c_mkr,    c_tool};
 }
 
 static void build_palette(void) {
@@ -745,6 +760,8 @@ static void render_row(int y, uint16_t *row, void *ctx) {
     if (y < STATUS_H) {
         uint16_t bg = y == STATUS_H - 1 ? c_grid : c_status;
         for (int x = 0; x < W; x++) row[x] = bg;
+    } else if (app->plugin) {
+        app->plugin->render_row(y, row);
     } else if (y < AXIS_Y) {
         int r = y - SPEC_Y;
         int h = SPEC_H - r; /* pixel height above the bottom, 1..SPEC_H */
@@ -796,6 +813,54 @@ static void render_row(int y, uint16_t *row, void *ctx) {
 static void show_message(const char *m) {
     snprintf(app->msg, sizeof(app->msg), "%s", m);
     app->msg_until_ms = now_ms() + 1800;
+}
+
+/* ---------- services for plugins (cyd_plugin.h) ---------- */
+
+void ui_text(int x, int y, int scale, uint16_t color, const char *s) {
+    text_add(x, y, scale, color, s);
+}
+void ui_text_center(int cx, int y, int scale, uint16_t color, const char *s) {
+    text_center(cx, y, scale, color, s);
+}
+int ui_text_width(const char *s, int scale) {
+    return text_width(s, scale);
+}
+void ui_rect(int x0, int y0, int x1, int y1, uint16_t fill, bool border, uint16_t border_color) {
+    rect_add(x0, y0, x1, y1, fill, border, border_color);
+}
+void ui_hit(int x0, int y0, int x1, int y1, int id) {
+    hit_add(x0, y0, x1, y1, HIT_PLUG + id);
+}
+void ui_button(int x0, int y0, int x1, int y1, int id, bool on, const char *label) {
+    button_add(x0, y0, x1, y1, HIT_PLUG + id, on);
+    if (label) {
+        int scale = text_width(label, 2) <= x1 - x0 - 6 ? 2 : 1;
+        text_center((x0 + x1) / 2, (y0 + y1 - FONT_H * scale) / 2, scale, c_text, label);
+    }
+}
+void ui_message(const char *m) {
+    show_message(m);
+}
+bool ui_message_active(void) {
+    return app->msg_until_ms > now_ms();
+}
+uint16_t ui_heat(int i) {
+    return app->palette[i < 0 ? 0 : i > 255 ? 255 : i];
+}
+uint16_t ui_rgb(uint8_t r, uint8_t g, uint8_t b) {
+    return lcd_rgb(r, g, b);
+}
+int64_t ui_now_ms(void) {
+    return now_ms();
+}
+unsigned cyd_spectrum_power(const uint32_t *s, unsigned n, const uint64_t **pw) {
+    unsigned segs = spectrum_power(s, n);
+    *pw = power;
+    return segs;
+}
+int cyd_db4(uint64_t p) {
+    return db4(p);
 }
 
 static void fmt_khz(char *b, size_t n, int64_t khz) {
@@ -956,20 +1021,30 @@ static void build_list(void) {
     rect_add(0, STATUS_H, W, TOOL_Y, c_panel, false, 0);
     hit_add(0, STATUS_H, W, TOOL_Y, HIT_NONE);
     /* group tabs + close */
-    int tw = (W - 50) / 3;
-    for (int g = 0; g < 3; g++) {
+    int tw = (W - 50) / GROUPS;
+    for (int g = 0; g < GROUPS; g++) {
         button_add(g * tw + 2, STATUS_H + 2, (g + 1) * tw, STATUS_H + 23, HIT_TAB + g, g == app->list_group);
         text_center(g * tw + tw / 2 + 1, STATUS_H + 9, 1, c_text, group_names[g]);
     }
     button_add(W - 46, STATUS_H + 2, W - 2, STATUS_H + 23, HIT_CLOSE, false);
     text_center(W - 24, STATUS_H + 9, 1, c_text, "CLOSE");
+    char b[48];
+    if (app->list_group == GROUP_TOOLS) {
+        for (int i = 0; i < PLUGIN_COUNT; i++) {
+            int y = LIST_Y0 + i * LIST_ROW;
+            if (app->hit_pressed == HIT_PLUGLIST + i) rect_add(2, y, W - 2, y + LIST_ROW - 1, c_panel_hi, false, 0);
+            hit_add(0, y, W, y + LIST_ROW, HIT_PLUGLIST + i);
+            text_add(8, y + 4, 2, c_text, plugins[i]->name);
+            text_add(W - 8 - text_width(plugins[i]->note, 1), y + 7, 1, c_dim, plugins[i]->note);
+        }
+        return;
+    }
     int idx[PRESET_COUNT];
     int n = list_items(app->list_group, idx);
     int max_scroll = n * LIST_ROW - LIST_ROWS * LIST_ROW;
     if (app->list_scroll > max_scroll) app->list_scroll = max_scroll;
     if (app->list_scroll < 0) app->list_scroll = 0;
     int first = app->list_scroll / LIST_ROW;
-    char b[48];
     for (int r = 0; r < LIST_ROWS && first + r < n; r++) {
         const preset_t *p = &presets[idx[first + r]];
         int y = LIST_Y0 + r * LIST_ROW;
@@ -1039,8 +1114,37 @@ static void build_help(void) {
     text_add(12, H - 16, 1, c_dim, "TAP ANYWHERE TO CLOSE");
 }
 
+static void build_plugin_status(void) {
+    char b[24];
+    button_add(2, 2, 58, STATUS_H - 3, HIT_BACK, false);
+    text_center(30, 9, 1, c_text, "< BACK");
+    text_add(64, 3, 1, c_text, app->plugin->name);
+    hit_add(W - 64, 0, W, STATUS_H, HIT_RUN);
+    if (app->msg_until_ms > now_ms()) {
+        text_add(W - 5 - text_width(app->msg, 1) > 140 ? W - 5 - text_width(app->msg, 1) : 140, 15, 1, c_peak,
+                 app->msg);
+    } else if (app->paused) {
+        text_add(W - 5 - text_width("PAUSED", 1), 15, 1, c_warn, "PAUSED");
+    } else if (app->capture_errors) {
+        snprintf(b, sizeof(b), "ERR %u", app->capture_errors);
+        text_add(W - 5 - text_width(b, 1), 15, 1, c_warn, b);
+    }
+    int64_t t = now_ms();
+    if (t - app->fps_shown_ms > 1000) {
+        app->fps_shown = (int)lroundf(app->fps);
+        app->fps_shown_ms = t;
+    }
+    snprintf(b, sizeof(b), "%dFPS", app->fps_shown);
+    text_add(W - 5 - text_width(b, 1), 4, 1, c_dim, b);
+}
+
 static void build_ui(void) {
     app->ntext = app->nrect = app->nhit = 0;
+    if (app->plugin) {
+        build_plugin_status();
+        app->plugin->build();
+        return;
+    }
     if (app->overlay == OV_HELP) {
         build_help();
         return;
@@ -1063,6 +1167,16 @@ static bool redraw_all = true;
 static void draw_frame(void) {
     int64_t t0 = esp_timer_get_time();
     build_ui();
+    if (app->plugin) {
+        uint32_t hs = band_hash(0, STATUS_H, 2166136261u);
+        if (redraw_all || hs != drawn_hash[0]) lcd_draw_rows(0, STATUS_H, render_row, NULL);
+        lcd_draw_rows(STATUS_H, H - STATUS_H, render_row, NULL);
+        drawn_hash[0] = hs;
+        drawn_hash[1] = drawn_hash[2] = 0;
+        redraw_all = false;
+        app->draw_us = (uint32_t)(esp_timer_get_time() - t0);
+        return;
+    }
     build_wf_lut();
     uint32_t hs = band_hash(0, STATUS_H, 2166136261u);
     uint32_t ha = band_hash(AXIS_Y, WF_Y, 2166136261u ^ (uint32_t)app->view_lo_khz ^ (uint32_t)app->view_span_khz * 7);
@@ -1235,6 +1349,79 @@ static void apply_preset(int idx) {
         app->last_freq_change_ms = 0;
     }
     show_message(p->name);
+}
+
+/* ---------- plugins ---------- */
+
+static void plugin_enter(const plugin_t *p) {
+    if (!p->start()) {
+        show_message("NO MEMORY");
+        return;
+    }
+    app->plugin = p;
+    app->plug_bw = -1;
+    app->paused = false;
+    app->capture_errors = 0;
+    redraw_all = true;
+    ESP_LOGI(TAG, "plugin %s, heap %u, psram %u", p->name, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+static void plugin_exit(void) {
+    if (!app->plugin) return;
+    app->plugin->stop();
+    app->plugin = NULL;
+    app->paused = false;
+    sdr_tune(app->target_mhz);
+    app->tuned_mhz = app->target_mhz;
+    apply_bandwidth();
+    if (sweeping()) sweep_begin();
+    view_reset();
+    build_view();
+    redraw_all = true;
+}
+
+void ui_exit_plugin(void) {
+    plugin_exit();
+}
+
+/* Capture for the plugin until its frame time is used up. */
+static void plugin_pass(void) {
+    const plugin_t *p = app->plugin;
+    if (app->paused) return;
+    int64_t t0 = esp_timer_get_time();
+    uint32_t cap_us = 0;
+    do {
+        plug_capture_t c = {0};
+        if (!p->plan(&c)) break;
+        if (c.n < 256 || c.n > SAMPLES) c.n = SAMPLES;
+        if (c.mhz != app->tuned_mhz) {
+            if (!sdr_tune(c.mhz)) {
+                p->process(NULL, &c, esp_timer_get_time());
+                continue;
+            }
+            app->tuned_mhz = c.mhz;
+        }
+        if ((int)c.bw_mhz != app->plug_bw) {
+            sdr_bandwidth(c.bw_mhz);
+            app->plug_bw = (int)c.bw_mhz;
+        }
+        lcd_wait_idle();
+        const uint32_t *s = NULL;
+        uint32_t us = 0;
+        int64_t c0 = esp_timer_get_time();
+        sdr_status_t st = sdr_capture(c.n, c.rate, &s, &us);
+        int64_t c1 = esp_timer_get_time();
+        cap_us += (uint32_t)(c1 - c0);
+        if (st != SDR_OK) {
+            app->capture_errors++;
+            s = NULL;
+        }
+        p->process(s, &c, c1);
+        if (!app->plugin) return; /* the plugin closed itself */
+    } while (esp_timer_get_time() - t0 < (int64_t)p->frame_us);
+    app->capture_us = cap_us;
+    app->dsp_us = (uint32_t)(esp_timer_get_time() - t0) - cap_us;
 }
 
 /* ---------- popups ---------- */
@@ -1430,6 +1617,9 @@ static void keypad_press(int k) {
 
 /* ---------- gestures ---------- */
 
+static void plugin_enter(const plugin_t *p);
+static void plugin_exit(void);
+
 static void on_tap(int id, int x, int y) {
     if (id >= HIT_TOOL && id < HIT_TOOL + TOOL_N) {
         int i = id - HIT_TOOL;
@@ -1472,12 +1662,22 @@ static void on_tap(int id, int x, int y) {
         apply_preset(id - HIT_LIST);
         return;
     }
-    if (id >= HIT_TAB && id < HIT_TAB + 3) {
+    if (id >= HIT_TAB && id < HIT_TAB + GROUPS) {
         app->list_group = id - HIT_TAB;
         app->list_scroll = 0;
         return;
     }
+    if (id >= HIT_PLUGLIST && id < HIT_PLUGLIST + PLUGIN_COUNT) {
+        app->overlay = OV_NONE;
+        plugin_enter(plugins[id - HIT_PLUGLIST]);
+        return;
+    }
+    if (id >= HIT_PLUG && id < HIT_PLUG + 100) {
+        if (app->plugin) app->plugin->tap(id - HIT_PLUG, x, y);
+        return;
+    }
     switch (id) {
+    case HIT_BACK: plugin_exit(); return;
     case HIT_CLOSE: app->overlay = OV_NONE; return;
     case HIT_FREQ:
         app->overlay = OV_KEYPAD;
@@ -1879,8 +2079,13 @@ void cyd_app_run(void) {
         bool touched = touch_read(&tx, &ty);
         gesture_update(touched, tx, ty);
         boot_key_poll();
-        retune_if_due(app->g.mode == G_PAN);
-        if (!app->paused) {
+        if (app->plugin)
+            plugin_pass();
+        else
+            retune_if_due(app->g.mode == G_PAN);
+        if (app->plugin) {
+            /* the plugin captured; drawn below */
+        } else if (!app->paused) {
             int64_t t0 = esp_timer_get_time();
             uint32_t cap_us = 0, dsp_us = 0;
             do {

@@ -1,0 +1,74 @@
+#pragma once
+/* Plugins: specialised screens that run their own capture plan.
+ *
+ * The spectrum view hands the radio and the screen below the status bar to a
+ * plugin. Each pass of the main loop asks the plugin where to listen next
+ * (plan), captures, and hands the snapshot over (process), repeating until
+ * frame_us has passed; then the frame is drawn from the plugin's build() (text,
+ * rectangles, buttons) and render_row() (pixels). Taps on the plugin's hit
+ * targets go to tap(). The status bar keeps a BACK button, the plugin name and
+ * the frame rate; BOOT still pauses and takes screenshots. */
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "sdr_rx.h"
+
+#define UI_W        320
+#define UI_H        240
+#define UI_STATUS_H 26 /* plugins own rows UI_STATUS_H..UI_H-1 */
+#define CYD_NFFT    1024
+
+typedef struct {
+    unsigned mhz;    /* LO, whole MHz */
+    unsigned rate;   /* SDR_RATE_* */
+    unsigned bw_mhz; /* analog filter, 0 = widest */
+    unsigned n;      /* samples, <= SDR_MAX_SAMPLES */
+} plug_capture_t;
+
+typedef struct {
+    const char *name; /* up to 11 characters: list entry and status bar */
+    const char *note; /* up to 16 characters */
+    uint32_t frame_us; /* capture this long between drawn frames */
+    bool (*start)(void);
+    void (*stop)(void);
+    /* where to listen next; false = no capture this pass */
+    bool (*plan)(plug_capture_t *c);
+    /* w = NULL when the capture failed; t_end_us = esp_timer time right after it */
+    void (*process)(const uint32_t *w, const plug_capture_t *c, int64_t t_end_us);
+    void (*build)(void);
+    void (*render_row)(int y, uint16_t *row);
+    void (*tap)(int id, int x, int y);
+} plugin_t;
+
+/* ---------- services of the host (cyd_app.c) ---------- */
+
+typedef struct {
+    uint16_t bg, status, grid, text, dim, warn, accent, peak, line, fill, panel, panel_hi, button, button_on, border,
+        mkr, tool;
+} ui_colours_t;
+extern ui_colours_t ui_col;
+
+void ui_text(int x, int y, int scale, uint16_t color, const char *s);
+void ui_text_center(int cx, int y, int scale, uint16_t color, const char *s);
+int ui_text_width(const char *s, int scale);
+void ui_rect(int x0, int y0, int x1, int y1, uint16_t fill, bool border, uint16_t border_color);
+/* id 0..99, passed back to plugin_t.tap */
+void ui_hit(int x0, int y0, int x1, int y1, int id);
+void ui_button(int x0, int y0, int x1, int y1, int id, bool on, const char *label);
+void ui_message(const char *m);
+bool ui_message_active(void);
+void ui_exit_plugin(void);
+/* waterfall colour scale, index 0..255 */
+uint16_t ui_heat(int i);
+uint16_t ui_rgb(uint8_t r, uint8_t g, uint8_t b);
+int64_t ui_now_ms(void);
+
+/* Welch power spectrum of a snapshot (Hann, 1024-point FFTs, DC notched),
+ * natural FFT order; returns the number of FFTs summed. */
+unsigned cyd_spectrum_power(const uint32_t *s, unsigned n, const uint64_t **power);
+/* 40*log10(p) (quarter dB), integer only */
+int cyd_db4(uint64_t p);
+/* full scale tone after the 1/N FFT, in quarter dB */
+#define CYD_DB_OFFSET_Q4 337
+
+extern const plugin_t plugin_fpv;

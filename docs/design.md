@@ -105,9 +105,39 @@ horizontal = pan, vertical on the spectrum = reference level, vertical on the
 waterfall = zoom (every 28 px is one step). A press that doesn't move is a tap,
 or a long press after 650 ms.
 
+## Plugins (`cyd_plugin.h`)
+
+A plugin is a `plugin_t`: a name, a frame time and hooks. Opening one from
+LIST → TOOLS hands it the radio and every row below the status bar.
+
+| Hook | Called |
+| --- | --- |
+| `start()`, `stop()` | on entering and leaving (buffers may stay allocated) |
+| `plan(&c)` | before every capture: LO, rate code, analog filter, samples |
+| `process(w, &c, t_end_us)` | with the snapshot (NULL if it failed) and the time right after it |
+| `build()` | each frame: text, rectangles, buttons and hit targets via `ui_*()` |
+| `render_row(y, row)` | each frame, for rows 26–239: the pixels under the text |
+| `tap(id, x, y)` | a tap on one of its hit targets |
+
+The main loop calls `plan`, tunes (only when the LO changed) and sets the
+filter (only when it changed), captures and calls `process`, repeating until
+`frame_us` has passed, then draws. The host keeps the status bar (**< BACK**,
+name, frame rate, PAUSED, messages) and BOOT. It also exports its Welch
+spectrum (`cyd_spectrum_power`), the integer dB function, the colour set and
+the waterfall palette. On the way back the spectrum view retunes, restores
+its filter and starts a fresh view.
+
+To add one: write `plug_<name>.c` with a `const plugin_t`, declare it in
+`cyd_plugin.h`, add it to `plugins[]` in `cyd_app.c` and to the sources in
+`main/CMakeLists.txt`. The FPV plugin is described in
+[fpv-video.md](fpv-video.md).
+
 ## Memory
 
 Static RAM ends at about `0x4081D900`, below the RF dump bank at `0x40820000`.
 At run time about 44 KB of internal heap stays free. In PSRAM: the app state
-(about 20 KB) and the waterfall (320 × 88 bytes). In internal RAM: the two DMA
-strips (2 × 10 KB) and the FFT buffers.
+(about 20 KB), the waterfall (320 × 88 bytes) and the FPV plugin's state and
+picture (about 45 KB). In internal RAM: the two DMA strips (2 × 10 KB) and the
+FFT buffers. `sdr_scratch()` gives 64 KB of scratch in the lower half of the
+reserved RF dump bank (0x40820000), valid between captures only; the FPV
+plugin keeps its demodulated samples there.
