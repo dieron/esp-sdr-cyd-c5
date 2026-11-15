@@ -12,6 +12,7 @@
 #include "driver/sdspi_host.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_rom_crc.h"
 #include "esp_vfs_fat.h"
 #include "cyd_board.h"
@@ -177,4 +178,26 @@ bool sd_save_screenshot(int width, int height, sd_row_source_t source, char *nam
     snprintf(name_out, name_len, "esp-sdr_%03d.png", next_index++);
     ESP_LOGI(TAG, "screenshot saved: %s", path);
     return true;
+}
+
+bool sd_card_ready(void) {
+    return sd_mount();
+}
+
+bool sd_append_line(const char *dir, const char *name, const char *line) {
+    static int64_t retry_after_us;
+    if (!card && esp_timer_get_time() < retry_after_us) return false;
+    if (!sd_mount()) {
+        retry_after_us = esp_timer_get_time() + 30000000;
+        return false;
+    }
+    char path[96];
+    snprintf(path, sizeof(path), MOUNT_POINT "/%s", dir);
+    if (mkdir(path, 0775) != 0 && errno != EEXIST) return false;
+    snprintf(path, sizeof(path), MOUNT_POINT "/%s/%s", dir, name);
+    FILE *f = fopen(path, "a");
+    if (!f) return false;
+    bool ok = fputs(line, f) >= 0 && fputc('\n', f) != EOF;
+    ok = (fclose(f) == 0) && ok;
+    return ok;
 }

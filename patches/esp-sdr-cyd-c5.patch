@@ -14,7 +14,7 @@ index 1b19d83..e622f64 100644
 +idf_build_set_property(CYD_LCD_SPI_MHZ "${CYD_LCD_SPI_MHZ}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..c6881df 100644
+index bb82010..30c5664 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
 @@ -65,10 +65,30 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
@@ -29,9 +29,9 @@ index bb82010..c6881df 100644
 +        message(FATAL_ERROR "ESP_SDR_CYD requires ESP32-C5")
 +    endif()
 +    list(APPEND sources "cyd/cyd_app.c" "cyd/cyd_display.c" "cyd/cyd_touch.c" "cyd/cyd_font.c" "cyd/cyd_sd.c"
-+        "cyd/fpv_dsp.c" "cyd/plug_fpv.c")
++        "cyd/fpv_dsp.c" "cyd/plug_fpv.c" "cyd/rdr_dsp.c" "cyd/plug_radar.c")
 +    list(APPEND target_includes "cyd")
-+    list(APPEND dependencies esp_driver_spi esp_driver_ledc fatfs sdmmc esp_driver_sdspi vfs)
++    list(APPEND dependencies esp_driver_spi esp_driver_ledc fatfs sdmmc esp_driver_sdspi vfs esp_partition)
 +endif()
 +
  idf_component_register(SRCS "${receiver}" ${sources}
@@ -50,10 +50,10 @@ index bb82010..c6881df 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..39efb64
+index 0000000..5f196e1
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2155 @@
+@@ -0,0 +1,2423 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -74,6 +74,10 @@ index 0000000..39efb64
 +
 +#include "driver/gpio.h"
 +#include "driver/usb_serial_jtag.h"
++#include "esp_rom_crc.h"
++#include "hal/usb_serial_jtag_ll.h"
++#include <dirent.h>
++#include <sys/stat.h>
 +#include "dsps_fft2r.h"
 +#include "esp_heap_caps.h"
 +#include "esp_log.h"
@@ -92,7 +96,7 @@ index 0000000..39efb64
 +
 +static const char *TAG = "cyd";
 +
-+#define FW_VERSION "0.2.0"
++#define FW_VERSION "0.3.0"
 +
 +/* ---------- layout (landscape 320x240) ---------- */
 +#define W        LCD_WIDTH
@@ -204,7 +208,7 @@ index 0000000..39efb64
 +#define GROUPS 4
 +#define GROUP_TOOLS 3
 +
-+static const plugin_t *const plugins[] = {&plugin_fpv};
++static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar};
 +#define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 +
 +static const unsigned range_choices[] = {40, 65, 90};
@@ -1557,6 +1561,7 @@ index 0000000..39efb64
 +}
 +
 +static void take_screenshot(void);
++static void take_screenshot_to(bool sd);
 +static void touch_calibrate(void);
 +
 +static void marker_to_peak(void) {
@@ -1868,7 +1873,7 @@ index 0000000..39efb64
 +/* Saved to the SD card as /screenshots/esp-sdr_NNN.png and, when a PC is
 + * listening on USB, also sent to tools/cyd_screenshot.py as one hex line per
 + * row of big-endian RGB565. */
-+static void take_screenshot(void) {
++static void take_screenshot_to(bool sd) {
 +    static uint16_t row[W];
 +    static char hex[W * 4 + 1];
 +    static const char digits[] = "0123456789abcdef";
@@ -1883,7 +1888,7 @@ index 0000000..39efb64
 +    build_wf_lut();
 +    lcd_wait_idle();
 +    char name[32];
-+    bool saved = sd_save_screenshot(W, H, shot_row, name, sizeof(name));
++    bool saved = sd && sd_save_screenshot(W, H, shot_row, name, sizeof(name));
 +    if (usb_serial_jtag_is_connected()) {
 +        printf("\nCYD-SHOT BEGIN %d %d\n", W, H);
 +        for (int y = 0; y < H; y++) {
@@ -1908,6 +1913,266 @@ index 0000000..39efb64
 +        show_message(usb_serial_jtag_is_connected() ? "SENT TO USB" : "NO SD CARD");
 +    }
 +    redraw_all = true;
++}
++
++static void take_screenshot(void) {
++    take_screenshot_to(true);
++}
++
++/* ---------- USB commands ----------
++ *
++ * The native USB port carries the log; the PC can also send commands, one per
++ * line (tools/cyd_usb.py). Replies are lines starting with "CYD-".
++ *
++ *   shot         screenshot to the PC (CYD-SHOT lines, as the BOOT key sends)
++ *   shotsd       the same, and also save it on the SD card
++ *   ls [dir]     list a directory of the SD card
++ *   get <path>   send a file from the SD card (hex lines, CRC-32 at the end)
++ *   tap <x> <y>  tap the screen there
++ *   info         version, plugin, frequency
++ *
++ * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
++ * card cannot appear as a USB drive; this is the way to get files off it. The
++ * port is polled from the main loop without a driver: its 64-byte receive
++ * FIFO holds a command until the next pass. */
++
++
++/* ---------- evidence log in flash ----------
++ *
++ * Partition "log" (2 MB after the app). Records are text lines "file|line\n",
++ * appended; the end is the first erased (0xff) byte. Each 4 KB sector is
++ * erased just before the first write into it, so "logclear" only has to erase
++ * the first one. Writes wait for the display bus to go idle (the flash cache
++ * is off while writing). */
++
++#include "esp_partition.h"
++
++static const esp_partition_t *log_part;
++static uint32_t log_end; /* next free byte */
++#define LOG_BUF 4096
++static char *log_buf; /* PSRAM: internal static RAM is full */
++static size_t log_fill;
++static int64_t log_flush_ms;
++static bool log_full;
++
++static void log_init(void) {
++    log_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "log");
++    log_buf = heap_caps_malloc(LOG_BUF, MALLOC_CAP_SPIRAM);
++    if (!log_buf) log_part = NULL;
++    if (!log_part) {
++        ESP_LOGW(TAG, "no log partition");
++        return;
++    }
++    /* first sector that starts erased, then the end inside the one before */
++    uint32_t sec = 0, nsec = log_part->size / 4096;
++    uint8_t b;
++    for (; sec < nsec; sec++) {
++        esp_partition_read(log_part, sec * 4096, &b, 1);
++        if (b == 0xff) break;
++    }
++    log_end = sec * 4096;
++    if (sec > 0) {
++        uint8_t buf[256];
++        uint32_t base = (sec - 1) * 4096;
++        log_end = base;
++        for (uint32_t off = 0; off < 4096; off += sizeof(buf)) {
++            esp_partition_read(log_part, base + off, buf, sizeof(buf));
++            uint32_t k = 0;
++            while (k < sizeof(buf) && buf[k] != 0xff) k++;
++            log_end = base + off + k;
++            if (k < sizeof(buf)) break;
++        }
++    }
++    log_full = log_end >= log_part->size;
++    ESP_LOGI(TAG, "log: %u of %u bytes used", (unsigned)log_end, (unsigned)log_part->size);
++}
++
++static void log_flush(void) {
++    log_flush_ms = now_ms();
++    if (!log_part || !log_fill) return;
++    lcd_wait_idle();
++    size_t done = 0;
++    while (done < log_fill && !log_full) {
++        if (log_end % 4096 == 0 && esp_partition_erase_range(log_part, log_end, 4096) != ESP_OK) break;
++        size_t room = 4096 - log_end % 4096, n = log_fill - done < room ? log_fill - done : room;
++        if (log_end + n > log_part->size) n = log_part->size - log_end;
++        if (esp_partition_write(log_part, log_end, log_buf + done, n) != ESP_OK) break;
++        log_end += n;
++        done += n;
++        log_full = log_end >= log_part->size;
++    }
++    log_fill = 0;
++}
++
++bool ui_log_append(const char *file, const char *line) {
++    if (!log_part || log_full) return false;
++    size_t need = strlen(file) + strlen(line) + 2;
++    if (need > LOG_BUF) return false;
++    if (log_fill + need > LOG_BUF) log_flush();
++    log_fill += (size_t)snprintf(log_buf + log_fill, LOG_BUF - log_fill, "%s|%s\n", file, line);
++    return true;
++}
++
++static void log_poll(void) {
++    if (log_fill && now_ms() - log_flush_ms > 5000) log_flush();
++}
++
++static void usb_reply_log(void) {
++    log_flush();
++    if (!log_part) {
++        printf("CYD-ERR no log partition\n");
++        return;
++    }
++    printf("CYD-LOG BEGIN %u\n", (unsigned)log_end);
++    static char *buf;
++    if (!buf) buf = heap_caps_malloc(512 + 3072, MALLOC_CAP_SPIRAM);
++    if (!buf) {
++        printf("CYD-ERR no memory\n");
++        return;
++    }
++    char *line = buf + 512;
++    size_t ll = 0;
++    for (uint32_t off = 0; off < log_end; off += 512) {
++        uint32_t n = log_end - off < 512 ? log_end - off : 512;
++        esp_partition_read(log_part, off, buf, n);
++        for (uint32_t i = 0; i < n; i++) {
++            if (buf[i] == '\n' || ll == 3071) {
++                line[ll] = 0;
++                printf("CYD-LOG %s\n", line);
++                ll = 0;
++            } else {
++                line[ll++] = buf[i];
++            }
++        }
++    }
++    printf("CYD-LOG END\n");
++    fflush(stdout);
++}
++
++static void usb_log_clear(void) {
++    log_fill = 0;
++    if (!log_part) return;
++    lcd_wait_idle();
++    /* every sector holding data: a later boot finds the end at the first erased sector */
++    uint32_t used = (log_end + 4095) / 4096 * 4096;
++    if (!used) used = 4096;
++    esp_partition_erase_range(log_part, 0, used);
++    log_end = 0;
++    log_full = false;
++    printf("CYD-OK log cleared\n");
++}
++
++static void usb_reply_file(const char *path) {
++    char full[96];
++    snprintf(full, sizeof(full), "/sd/%s", path[0] == '/' ? path + 1 : path);
++    lcd_wait_idle();
++    if (!sd_card_ready()) {
++        printf("CYD-ERR no sd card\n");
++        return;
++    }
++    FILE *f = fopen(full, "rb");
++    if (!f) {
++        printf("CYD-ERR cannot open %s\n", full);
++        return;
++    }
++    fseek(f, 0, SEEK_END);
++    long size = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    printf("CYD-FILE BEGIN %ld %s\n", size, path);
++    static uint8_t buf[256];
++    static char hex[sizeof(buf) * 2 + 1];
++    static const char digits[] = "0123456789abcdef";
++    uint32_t crc = 0;
++    size_t n;
++    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
++        crc = esp_rom_crc32_le(crc, buf, n);
++        for (size_t i = 0; i < n; i++) {
++            hex[2 * i] = digits[buf[i] >> 4];
++            hex[2 * i + 1] = digits[buf[i] & 15];
++        }
++        hex[2 * n] = 0;
++        printf("CYD-FILE %s\n", hex);
++    }
++    fclose(f);
++    printf("CYD-FILE END %08lx\n", (unsigned long)crc);
++    fflush(stdout);
++}
++
++static void usb_reply_ls(const char *dir) {
++    char full[96];
++    snprintf(full, sizeof(full), "/sd/%s", dir[0] == '/' ? dir + 1 : dir);
++    lcd_wait_idle();
++    if (!sd_card_ready()) {
++        printf("CYD-ERR no sd card\n");
++        return;
++    }
++    DIR *d = opendir(full);
++    if (!d) {
++        printf("CYD-ERR cannot list %s\n", full);
++        return;
++    }
++    struct dirent *e;
++    while ((e = readdir(d)) != NULL) {
++        char p[400];
++        struct stat sb;
++        snprintf(p, sizeof(p), "%s/%s", full, e->d_name);
++        bool isdir = e->d_type == DT_DIR;
++        long size = (!isdir && stat(p, &sb) == 0) ? (long)sb.st_size : 0;
++        printf("CYD-LS %ld %s%s\n", size, e->d_name, isdir ? "/" : "");
++    }
++    closedir(d);
++    printf("CYD-LS END\n");
++    fflush(stdout);
++}
++
++static void usb_command(char *line) {
++    char *cmd = strtok(line, " \t\r");
++    if (!cmd) return;
++    char *a1 = strtok(NULL, " \t\r"), *a2 = strtok(NULL, " \t\r");
++    if (!strcmp(cmd, "shot") || !strcmp(cmd, "shotsd")) {
++        take_screenshot_to(!strcmp(cmd, "shotsd"));
++    } else if (!strcmp(cmd, "ls")) {
++        usb_reply_ls(a1 ? a1 : "");
++    } else if (!strcmp(cmd, "get") && a1) {
++        usb_reply_file(a1);
++    } else if (!strcmp(cmd, "tap") && a1 && a2) {
++        int x = atoi(a1), y = atoi(a2);
++        int id = hit_test(x, y);
++        printf("CYD-OK tap %d %d hit %d\n", x, y, id);
++        on_tap(id, x, y);
++    } else if (!strcmp(cmd, "log")) {
++        usb_reply_log();
++    } else if (!strcmp(cmd, "logclear")) {
++        usb_log_clear();
++    } else if (!strcmp(cmd, "info")) {
++        printf("CYD-INFO version %s plugin %s tuned %u target %u paused %d\n", FW_VERSION,
++               app->plugin ? app->plugin->name : "-", app->tuned_mhz, app->target_mhz, app->paused);
++    } else {
++        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info\n");
++    }
++    fflush(stdout);
++}
++
++static void usb_poll(void) {
++    static char line[96];
++    static int len;
++    uint8_t buf[64];
++    while (usb_serial_jtag_ll_rxfifo_data_available()) {
++        int n = usb_serial_jtag_ll_read_rxfifo(buf, sizeof(buf));
++        if (n <= 0) break;
++        for (int i = 0; i < n; i++) {
++            char c = (char)buf[i];
++            if (c == '\n' || c == '\r') {
++                if (len) {
++                    line[len] = 0;
++                    len = 0;
++                    usb_command(line);
++                }
++            } else if (len < (int)sizeof(line) - 1) {
++                line[len++] = c;
++            }
++        }
++    }
 +}
 +
 +/* ---------- touch calibration ---------- */
@@ -2097,6 +2362,7 @@ index 0000000..39efb64
 +        abort();
 +    }
 +    build_palette();
++    log_init();
 +    settings_t *c = &app->cfg;
 +    bool have_cfg = c->magic == CFG_MAGIC;
 +    app->band_freq[0] = have_cfg && c->freq[0] ? c->freq[0] : bands[0].def_mhz;
@@ -2135,6 +2401,8 @@ index 0000000..39efb64
 +        bool touched = touch_read(&tx, &ty);
 +        gesture_update(touched, tx, ty);
 +        boot_key_poll();
++        usb_poll();
++        log_poll();
 +        if (app->plugin)
 +            plugin_pass();
 +        else
@@ -2599,10 +2867,10 @@ index 0000000..f025c0a
 +const char *font_glyph(char c);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..4db9359
+index 0000000..42a5872
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,80 @@
 +#pragma once
 +/* Plugins: specialised screens that run their own capture plan.
 + *
@@ -2667,6 +2935,11 @@ index 0000000..4db9359
 +uint16_t ui_heat(int i);
 +uint16_t ui_rgb(uint8_t r, uint8_t g, uint8_t b);
 +int64_t ui_now_ms(void);
++/* Evidence log in a 2 MB flash partition: survives power loss, read back over
++ * USB ("log" command, tools/cyd_usb.py COM12 log). One line per call, filed
++ * under `file` (e.g. "radar_pulses.csv"). Lines are buffered and written every
++ * few seconds; returns false when the log is full. */
++bool ui_log_append(const char *file, const char *line);
 +
 +/* Welch power spectrum of a snapshot (Hann, 1024-point FFTs, DC notched),
 + * natural FFT order; returns the number of FFTs summed. */
@@ -2677,12 +2950,13 @@ index 0000000..4db9359
 +#define CYD_DB_OFFSET_Q4 337
 +
 +extern const plugin_t plugin_fpv;
++extern const plugin_t plugin_radar;
 diff --git a/main/cyd/cyd_sd.c b/main/cyd/cyd_sd.c
 new file mode 100644
-index 0000000..6f5d612
+index 0000000..582209b
 --- /dev/null
 +++ b/main/cyd/cyd_sd.c
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,203 @@
 +/* SD card screenshots. The card sits on the display's SPI bus (CS 10); the
 + * FAT volume is mounted read/write at /sd on first use and never formatted.
 + * Pictures are written as uncompressed PNG: deflate "stored" blocks, so no
@@ -2697,6 +2971,7 @@ index 0000000..6f5d612
 +#include "driver/sdspi_host.h"
 +#include "esp_heap_caps.h"
 +#include "esp_log.h"
++#include "esp_timer.h"
 +#include "esp_rom_crc.h"
 +#include "esp_vfs_fat.h"
 +#include "cyd_board.h"
@@ -2863,12 +3138,34 @@ index 0000000..6f5d612
 +    ESP_LOGI(TAG, "screenshot saved: %s", path);
 +    return true;
 +}
++
++bool sd_card_ready(void) {
++    return sd_mount();
++}
++
++bool sd_append_line(const char *dir, const char *name, const char *line) {
++    static int64_t retry_after_us;
++    if (!card && esp_timer_get_time() < retry_after_us) return false;
++    if (!sd_mount()) {
++        retry_after_us = esp_timer_get_time() + 30000000;
++        return false;
++    }
++    char path[96];
++    snprintf(path, sizeof(path), MOUNT_POINT "/%s", dir);
++    if (mkdir(path, 0775) != 0 && errno != EEXIST) return false;
++    snprintf(path, sizeof(path), MOUNT_POINT "/%s/%s", dir, name);
++    FILE *f = fopen(path, "a");
++    if (!f) return false;
++    bool ok = fputs(line, f) >= 0 && fputc('\n', f) != EOF;
++    ok = (fclose(f) == 0) && ok;
++    return ok;
++}
 diff --git a/main/cyd/cyd_sd.h b/main/cyd/cyd_sd.h
 new file mode 100644
-index 0000000..eda11fb
+index 0000000..3eb2f37
 --- /dev/null
 +++ b/main/cyd/cyd_sd.h
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,21 @@
 +#pragma once
 +#include <stdbool.h>
 +#include <stddef.h>
@@ -2882,6 +3179,14 @@ index 0000000..eda11fb
 + * the card on first use, on the display's SPI bus; never formats it. On success writes the file name (e.g.
 + * "esp-sdr_007.png") to name_out and returns true. */
 +bool sd_save_screenshot(int width, int height, sd_row_source_t source, char *name_out, size_t name_len);
++
++/* Append one line (a newline is added) to dir/name on the SD card, creating
++ * both if needed. After a failed mount it retries at most every 30 s.
++ * Call with the display bus idle (lcd_wait_idle). */
++bool sd_append_line(const char *dir, const char *name, const char *line);
++
++/* Mount the card if needed; files are then under /sd. */
++bool sd_card_ready(void);
 diff --git a/main/cyd/cyd_touch.c b/main/cyd/cyd_touch.c
 new file mode 100644
 index 0000000..059c1a1
@@ -3047,15 +3352,25 @@ index 0000000..c13115a
 +bool touch_read(int *x, int *y);
 diff --git a/main/cyd/fpv_dsp.c b/main/cyd/fpv_dsp.c
 new file mode 100644
-index 0000000..429664c
+index 0000000..2eb427d
 --- /dev/null
 +++ b/main/cyd/fpv_dsp.c
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,541 @@
 +/* Analog FPV video detection and picture recovery. See fpv_dsp.h. */
 +#include "fpv_dsp.h"
 +
 +#include <stdlib.h>
 +#include <string.h>
++
++/* Big work buffers come from the heap (PSRAM on the C5, whose internal static
++ * RAM must end below the RF dump bank). */
++#ifdef ESP_PLATFORM
++#include "esp_heap_caps.h"
++#define DSP_ALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM)
++#else
++#include <stdlib.h>
++#define DSP_ALLOC(n) malloc(n)
++#endif
 +
 +/* atan(k/256) for k = 0..256, pi = 32768 */
 +static const int16_t atan_tbl[257] = {
@@ -3101,6 +3416,10 @@ index 0000000..429664c
 +    return y < 0 ? -a : a;
 +}
 +
++int fpv_atan2(int32_t y, int32_t x) {
++    return iatan2(y, x);
++}
++
 +static inline int16_t sat16(int v) {
 +    return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
 +}
@@ -3130,7 +3449,8 @@ index 0000000..429664c
 +    }
 +    int mi = si / (int)n, mq = sq / (int)n;
 +    /* 1 us blocks (at most 1024 of them) for the duty cycle */
-+    static uint32_t blocks[1024];
++    static uint32_t *blocks;
++    if (!blocks && !(blocks = DSP_ALLOC(1024 * sizeof(uint32_t)))) return;
 +    unsigned blk = fs_hz / 1000000;
 +    if (blk < 4) blk = 4;
 +    while (n / blk > 1024) blk++;
@@ -3472,11 +3792,12 @@ index 0000000..429664c
 +
 +/* ---------- simulated transmitter ---------- */
 +
-+static int16_t sin_tbl[1024];
++static int16_t *sin_tbl;
 +static bool sin_ready;
 +
 +#include <math.h>
 +static void sin_init(void) {
++    if (!sin_tbl && !(sin_tbl = DSP_ALLOC(1024 * sizeof(int16_t)))) return;
 +    for (int k = 0; k < 1024; k++) sin_tbl[k] = (int16_t)lrint(16384.0 * sin(2 * M_PI * k / 1024));
 +    sin_ready = true;
 +}
@@ -3505,6 +3826,7 @@ index 0000000..429664c
 +
 +void fpv_sim_capture(fpv_sim_t *s, uint32_t *w, unsigned n, unsigned fs_hz, int64_t t0_ps) {
 +    if (!sin_ready) sin_init();
++    if (!sin_ready) return;
 +    const std_t *st = &stds[s->standard == FPV_STD_NTSC ? FPV_STD_NTSC : FPV_STD_PAL];
 +    bool pal = st->frame_lines == 625;
 +    /* time in units of 1/8 ns */
@@ -3577,10 +3899,10 @@ index 0000000..429664c
 +}
 diff --git a/main/cyd/fpv_dsp.h b/main/cyd/fpv_dsp.h
 new file mode 100644
-index 0000000..040ea23
+index 0000000..227a927
 --- /dev/null
 +++ b/main/cyd/fpv_dsp.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,100 @@
 +#pragma once
 +/* Analog FPV video detection and picture recovery from ESP-SDR snapshots.
 + *
@@ -3634,6 +3956,9 @@ index 0000000..040ea23
 + * chosen polarity applied (sync = most negative). pol_hint (+1/-1, 0 = none)
 + * breaks the tie when both polarities look like video. */
 +bool fpv_sync(int16_t *d, fpv_analysis_t *a, int pol_hint);
++
++/* atan2(y, x) in integer arithmetic, pi = 32768 (shared with rdr_dsp.c) */
++int fpv_atan2(int32_t y, int32_t x);
 +
 +/* Instantaneous frequency in Hz from demod units. */
 +static inline int32_t fpv_units_to_hz(int32_t u, unsigned fs_hz) {
@@ -4488,6 +4813,1467 @@ index 0000000..3f3682e
 +    .render_row = fpv_render_row,
 +    .tap = fpv_tap,
 +};
+diff --git a/main/cyd/plug_radar.c b/main/cyd/plug_radar.c
+new file mode 100644
+index 0000000..795f0e6
+--- /dev/null
++++ b/main/cyd/plug_radar.c
+@@ -0,0 +1,672 @@
++/* RADAR: find pulsed radars in 5240-5800 MHz (weather radars, the radars the
++ * Wi-Fi DFS channels must give way to) and show how they transmit.
++ *
++ * Radars send no data: short pulses of one carrier (sometimes swept, a
++ * chirp), a few hundred to a few thousand times a second, from an antenna
++ * that turns. What this screen measures:
++ *
++ * SCAN steps across the band in 40 MHz slices of 80 MS/s snapshots (six per
++ * step) and lists every radar it hears: frequency, pulse width, chirp,
++ * level, the Wi-Fi channel it lands on, last heard. DETAIL stays on one
++ * radar at 20 MS/s and adds the pulse repetition interval (PRI), the antenna
++ * rotation period (from the level peaks each time the beam passes), the
++ * pulse shape and a 64 s level history. Events (a radar appearing, or
++ * reappearing after a minute of silence) go to the LOG list and, with a card,
++ * to /sd/radar/radar_log.csv.
++ *
++ * The board sees only a few percent of the air time (snapshots of 205 us at
++ * 80 MS/s or 819 us at 20 MS/s), so a distant radar shows up only when its
++ * main beam sweeps past; a nearby one is heard through its sidelobes all the
++ * time. SIM adds two simulated radars to the real captures. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_random.h"
++#include "esp_timer.h"
++
++#include "cyd_display.h"
++#include "cyd_plugin.h"
++#include "cyd_sd.h"
++#include "rdr_dsp.h"
++
++static const char *TAG = "radar";
++
++#define SCAN_LO    5240
++#define SCAN_HI    5800
++#define SCAN_STEP  30 /* MHz kept of each 80 MS/s capture: the middle, away from the filter edges */
++#define NSTEP      ((SCAN_HI - SCAN_LO + SCAN_STEP - 1) / SCAN_STEP)
++#define DWELL      6 /* snapshots per step */
++#define MIN_PULSES 3 /* list a radar after this many pulses */
++
++/* layout */
++#define HEAD_Y   28
++#define BAND_Y0  40
++#define BAND_H   46
++#define LIST_Y0  92
++#define LIST_ROW 23
++#define LIST_N   5
++#define BTN_Y0   208
++#define SHAPE_X1 196
++#define SHAPE_Y0 40
++#define SHAPE_H  76
++#define HIST_Y0  130
++#define HIST_H   74
++
++enum { ID_LIST = 1, ID_BTN = 10, ID_LOG = 30 };
++typedef enum { M_SCAN, M_DETAIL } mode_t;
++
++typedef struct {
++    int64_t ms;
++    int32_t khz, width_ns, chirp_khz;
++    int16_t db;
++    uint8_t again;
++} event_t;
++#define NEV 8
++
++typedef struct {
++    mode_t mode;
++    bool sim, log_open;
++    rdr_track_t scan, det;
++    int step, dwell;
++    int64_t sweep_t0_ms;
++    uint32_t sweep_ms, sweeps;
++    uint32_t noise;
++    /* band strip: strongest recent pulse per column */
++    uint8_t col_lvl[UI_W];
++    int64_t col_ms[UI_W];
++    /* detail */
++    int64_t det_khz;
++    int det_slot; /* entry in the scan list it came from */
++    int64_t det_t0_ms;
++    int64_t est_ms;
++    int est_next;
++    /* events */
++    event_t ev[NEV];
++    int nev, evi;
++    int64_t last_heard_ms[RDR_MAX_RADARS]; /* per scan slot, for "again" events */
++    rdr_snap_t snap;
++    int64_t iq_ms, sum_ms; /* last raw pulse / summary written to the card */
++    /* stats */
++    uint32_t snaps, pulses, rejected, us_find;
++    int64_t stats_ms;
++} radar_app_t;
++
++static radar_app_t *st;
++static const rdr_sim_t sims[2] = {
++    {5615300, 1100, 938000, 0, 12000, 60, 300, 12},       /* TDWR-like weather radar */
++    {5530600, 30000, 3300000, 2000, 7000, 100, 150, 15}, /* chirped radar */
++};
++
++static unsigned rate_hz(unsigned code) {
++    static const unsigned r[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
++    return code < 6 ? r[code] : 20000000;
++}
++
++static int x_of_khz(int64_t khz) {
++    return (int)((khz - SCAN_LO * 1000LL) * UI_W / ((SCAN_HI - SCAN_LO) * 1000LL));
++}
++
++/* 20 MHz Wi-Fi channel a frequency falls in, 0 if none */
++static int wifi_channel(int64_t khz) {
++    for (int ch = 36; ch <= 177; ch += 4) {
++        int64_t c = (5000 + 5LL * ch) * 1000;
++        if (khz >= c - 10000 && khz < c + 10000) return ch;
++    }
++    return 0;
++}
++
++static bool is_dfs(int ch) {
++    return (ch >= 52 && ch <= 64) || (ch >= 100 && ch <= 144);
++}
++
++static int level_db(const rdr_radar_t *r, bool last) {
++    return (rdr_db4(last ? r->last_peak : r->peak) - rdr_db4(r->noise ? r->noise : 1)) / 4;
++}
++
++static int64_t age_ms(const rdr_radar_t *r, int64_t now_ps) {
++    return (now_ps - r->last_ps) / 1000000000;
++}
++
++/* Listed once it has a few pulses, at least one 12 dB over the noise (weaker
++ * scraps can't be told from Wi-Fi), and at least half the strong ones of the same width
++ * (a radar repeats its pulse; scraps of other signals don't). */
++static bool radar_like(const rdr_radar_t *r) {
++    if (!r->used) return false;
++    if (r->shown) return true; /* once listed, it stays */
++    bool ok = r->pulses >= MIN_PULSES && r->steady * 2 >= r->strong &&
++              rdr_db4(r->peak) - rdr_db4(r->noise ? r->noise : 1) >= 12 * 4;
++    if (ok) ((rdr_radar_t *)r)->shown = true;
++    return ok;
++}
++
++static int64_t now_ps(void) {
++    return esp_timer_get_time() * 1000000;
++}
++
++/* ---------- start / stop ---------- */
++
++static bool radar_start(void) {
++    if (!st) {
++        st = heap_caps_calloc(1, sizeof(radar_app_t), MALLOC_CAP_SPIRAM);
++        if (!st) return false;
++        rdr_track_init(&st->scan);
++        rdr_track_init(&st->det);
++    }
++    esp_log_level_set(TAG, ESP_LOG_INFO); /* the receiver mutes every tag but "cyd" */
++    st->mode = M_SCAN;
++    st->step = st->dwell = 0;
++    st->sweep_t0_ms = ui_now_ms();
++    st->stats_ms = ui_now_ms();
++    return true;
++}
++
++static void radar_stop(void) {
++}
++
++/* ---------- events ---------- */
++
++static void add_event(const rdr_radar_t *r, bool again) {
++    event_t *e = &st->ev[st->evi];
++    st->evi = (st->evi + 1) % NEV;
++    if (st->nev < NEV) st->nev++;
++    e->ms = ui_now_ms();
++    e->khz = (int32_t)r->freq_khz;
++    e->width_ns = r->width_ns;
++    e->chirp_khz = r->chirp_khz;
++    e->db = (int16_t)level_db(r, false);
++    e->again = again;
++    char line[96];
++    snprintf(line, sizeof(line), "%lld,%.3f,%.2f,%d,%u,%d,%s%s", (long long)(e->ms / 1000), r->freq_khz / 1000.0,
++             r->width_ns / 1000.0, (int)r->chirp_khz, (unsigned)(r->pri_ns / 1000), e->db, again ? "again" : "new",
++             st->sim ? ",sim" : "");
++    ESP_LOGI(TAG, "event %s", line);
++    ui_log_append("radar_events.csv", line);
++    lcd_wait_idle();
++    sd_append_line("radar", "radar_log.csv", line);
++}
++
++/* ---------- evidence on the SD card ----------
++ *
++ * /radar/pulses.csv: the raw samples around a strong pulse (at most one every
++ * 3 s): uptime ms, LO MHz, sample rate, noise, width ns, freq Hz, chirp Hz,
++ * env, spread Hz, first sample index, then 384 words as hex (I bits 0-9, -Q
++ * bits 10-19). /radar/summary.csv: every 10 s, each candidate with 3+ pulses,
++ * listed or not. Enough to decide afterwards whether it was a radar. */
++
++static void record(const rdr_snap_t *s, const uint32_t *w, const plug_capture_t *c, unsigned fs) {
++    int64_t t = ui_now_ms();
++    if (t - st->iq_ms >= 3000) {
++        const rdr_pulse_t *best = NULL;
++        int32_t half_hz = st->mode == M_DETAIL ? 9000000 : SCAN_STEP * 500000; /* the band in use */
++        for (int i = 0; i < s->n; i++)
++            if (rdr_db4(s->p[i].peak) - rdr_db4(s->noise) >= 12 * 4 && s->p[i].freq_hz <= half_hz &&
++                s->p[i].freq_hz >= -half_hz && (!best || s->p[i].peak > best->peak))
++                best = &s->p[i];
++        if (best) {
++            st->iq_ms = t;
++            enum { NW = 384 };
++            static char line[64 + NW * 5 + 16];
++            int at = (best->start_q8 >> 8) - 64;
++            if (at < 0) at = 0;
++            if (at + NW > (int)c->n) at = (int)c->n - NW;
++            int len = snprintf(line, sizeof(line), "%lld,%u,%u,%u,%d,%d,%d,%d,%d,%d,", (long long)t, c->mhz, fs,
++                               (unsigned)s->noise, (int)best->width_ns, (int)best->freq_hz, (int)best->chirp_hz,
++                               best->env_x100, (int)best->spread_hz, at);
++            static const char digits[] = "0123456789abcdef";
++            for (int j = 0; j < NW; j++) {
++                uint32_t v = w[at + j] & 0xfffffu;
++                for (int k = 4; k >= 0; k--) line[len++] = digits[(v >> (4 * k)) & 15];
++            }
++            line[len] = 0;
++            ui_log_append("radar_pulses.csv", line);
++            lcd_wait_idle();
++            sd_append_line("radar", "pulses.csv", line);
++        }
++    }
++    if (t - st->sum_ms >= 10000) {
++        st->sum_ms = t;
++        const rdr_track_t *tr = st->mode == M_DETAIL ? &st->det : &st->scan;
++        for (int k = 0; k < RDR_MAX_RADARS; k++) {
++            const rdr_radar_t *r = &tr->r[k];
++            if (!r->used || r->pulses < 3) continue;
++            char line[160];
++            snprintf(line, sizeof(line), "%lld,%s,%.3f,%.2f,%d,%u,%u,%u,%d,%u,%u,%s%s", (long long)t,
++                     st->mode == M_DETAIL ? "detail" : "scan", r->freq_khz / 1000.0, r->width_ns / 1000.0,
++                     (int)r->chirp_khz, (unsigned)r->pulses, (unsigned)r->strong, (unsigned)r->steady,
++                     level_db(r, false), (unsigned)(r->pri_ns / 1000), (unsigned)r->rot_ms,
++                     radar_like(r) ? "listed" : "hidden", st->sim ? ",sim" : "");
++            ui_log_append("radar_summary.csv", line);
++            lcd_wait_idle();
++            sd_append_line("radar", "summary.csv", line);
++        }
++    }
++}
++
++/* ---------- capture plan and processing ---------- */
++
++static bool radar_plan(plug_capture_t *c) {
++    c->n = SDR_MAX_SAMPLES;
++    if (st->mode == M_DETAIL) {
++        c->mhz = (unsigned)((st->det_khz + 500) / 1000);
++        c->rate = SDR_RATE_20M;
++        c->bw_mhz = 24;
++        return true;
++    }
++    c->mhz = SCAN_LO + SCAN_STEP / 2 + SCAN_STEP * st->step;
++    c->rate = SDR_RATE_80M;
++    c->bw_mhz = 0;
++    return true;
++}
++
++static void note_columns(const rdr_snap_t *s, int64_t lo_khz) {
++    int64_t t = ui_now_ms();
++    for (int i = 0; i < s->n; i++) {
++        int x = x_of_khz(lo_khz + s->p[i].freq_hz / 1000);
++        if (x < 0 || x >= UI_W) continue;
++        int lvl = (rdr_db4(s->p[i].peak) - rdr_db4(s->noise)) / 4;
++        if (t - st->col_ms[x] > 10000 || lvl > st->col_lvl[x]) st->col_lvl[x] = (uint8_t)(lvl < 0 ? 0 : lvl > 60 ? 60 : lvl);
++        st->col_ms[x] = t;
++    }
++}
++
++static void radar_process(const uint32_t *w, const plug_capture_t *c, int64_t t_end_us) {
++    unsigned fs = rate_hz(c->rate);
++    int64_t t0_ps = t_end_us * 1000000 - (int64_t)c->n * (1000000000000LL / fs);
++    int64_t lo_khz = (int64_t)c->mhz * 1000;
++    if (w) {
++        int32_t half_khz = c->rate == SDR_RATE_80M ? 24000 : 12000;
++        if (st->sim) {
++            uint32_t *out = (uint32_t *)w; /* the capture buffer is ours until the next capture */
++            for (int k = 0; k < 2; k++) rdr_sim_add(&sims[k], out, c->n, fs, lo_khz, half_khz, t0_ps);
++        }
++        int64_t f0 = esp_timer_get_time();
++        rdr_snap_t *sp = &st->snap;
++        rdr_find_pulses(w, c->n, fs, sp);
++        const rdr_snap_t *s = sp;
++        st->us_find += (uint32_t)(esp_timer_get_time() - f0);
++        st->snaps++;
++        st->pulses += s->n;
++        st->rejected += s->rejected;
++        st->noise = s->noise;
++        note_columns(s, lo_khz);
++        if (st->mode == M_DETAIL) {
++            rdr_track_feed(&st->det, s, w, c->n, fs, lo_khz, 9000, t0_ps);
++            record(s, w, c, fs);
++        } else {
++            int created = rdr_track_feed(&st->scan, s, w, c->n, fs, lo_khz, SCAN_STEP * 500, t0_ps);
++            (void)created;
++            record(s, w, c, fs);
++            /* events: a radar heard for the first time (once it has a few pulses), or again after a minute */
++            int64_t t = ui_now_ms();
++            for (int k = 0; k < RDR_MAX_RADARS; k++) {
++                const rdr_radar_t *r = &st->scan.r[k];
++                if (!radar_like(r) || r->last_ps < t0_ps) continue;
++                if (st->last_heard_ms[k] == 0)
++                    add_event(r, false);
++                else if (t - st->last_heard_ms[k] > 60000)
++                    add_event(r, true);
++                st->last_heard_ms[k] = t;
++            }
++        }
++    }
++    if (st->mode == M_SCAN && ++st->dwell >= DWELL) {
++        st->dwell = 0;
++        if (++st->step >= NSTEP) {
++            st->step = 0;
++            int64_t t = ui_now_ms();
++            st->sweep_ms = (uint32_t)(t - st->sweep_t0_ms);
++            st->sweep_t0_ms = t;
++            st->sweeps++;
++        }
++    }
++    /* estimates: the watched radar once a second, else one scan entry per second */
++    int64_t t = ui_now_ms();
++    if (t - st->est_ms >= 1000) {
++        st->est_ms = t;
++        if (st->mode == M_DETAIL) {
++            for (int k = 0; k < RDR_MAX_RADARS; k++)
++                if (st->det.r[k].used) rdr_track_estimate(&st->det.r[k]);
++        } else {
++            for (int n = 0; n < RDR_MAX_RADARS; n++) {
++                int k = (st->est_next + n) % RDR_MAX_RADARS;
++                if (st->scan.r[k].used) {
++                    rdr_track_estimate(&st->scan.r[k]);
++                    st->est_next = k + 1;
++                    break;
++                }
++            }
++        }
++    }
++    if (t - st->stats_ms >= 5000) {
++        unsigned n = st->snaps ? st->snaps : 1;
++        ESP_LOGI(TAG, "%s: %.1f snapshots/s, find %u us each, noise %u, pulses %u, rejected %u%s",
++                 st->mode == M_DETAIL ? "detail" : "scan", st->snaps * 1000.0f / (float)(t - st->stats_ms),
++                 (unsigned)(st->us_find / n), (unsigned)st->noise, (unsigned)st->pulses, (unsigned)st->rejected,
++                 st->sim ? " (sim)" : "");
++        if (st->mode == M_DETAIL)
++            for (int k = 0; k < RDR_MAX_RADARS; k++) {
++                const rdr_radar_t *r = &st->det.r[k];
++                if (!r->used || r->pulses < MIN_PULSES) continue;
++                ESP_LOGI(TAG, "  %.3f MHz width %.2f us chirp %d kHz pulses %u PRI %.1f us (%d) rot %.1f s (%d) %d dB",
++                         r->freq_khz / 1000.0, r->width_ns / 1000.0, (int)r->chirp_khz, (unsigned)r->pulses,
++                         r->pri_ns / 1000.0, r->pri_support, r->rot_ms / 1000.0, r->rot_hits, level_db(r, false));
++            }
++        st->snaps = st->pulses = st->rejected = st->us_find = 0;
++        st->stats_ms = t;
++    }
++}
++
++/* ---------- drawing ---------- */
++
++static int listed(int *idx) {
++    int n = 0;
++    for (int k = 0; k < RDR_MAX_RADARS; k++)
++        if (radar_like(&st->scan.r[k])) idx[n++] = k;
++    /* most recent first */
++    for (int i = 1; i < n; i++)
++        for (int j = i; j > 0 && st->scan.r[idx[j]].last_ps > st->scan.r[idx[j - 1]].last_ps; j--) {
++            int x = idx[j];
++            idx[j] = idx[j - 1];
++            idx[j - 1] = x;
++        }
++    return n;
++}
++
++static void fmt_age(char *b, size_t n, int64_t ms) {
++    if (ms < 2000)
++        snprintf(b, n, "NOW");
++    else if (ms < 120000)
++        snprintf(b, n, "%lldS AGO", (long long)(ms / 1000));
++    else
++        snprintf(b, n, "%lldM AGO", (long long)(ms / 60000));
++}
++
++static void buttons(const char *const *labels, int n, int on_mask) {
++    for (int i = 0; i < n; i++) {
++        int x0 = i * UI_W / n, x1 = (i + 1) * UI_W / n;
++        ui_button(x0 + 1, BTN_Y0 + 1, x1 - 1, UI_H, ID_BTN + i, (on_mask >> i) & 1, labels[i]);
++    }
++}
++
++static void build_log(void) {
++    ui_rect(6, 34, UI_W - 6, BTN_Y0 - 4, ui_col.panel, true, ui_col.border);
++    ui_hit(6, 34, UI_W - 6, BTN_Y0 - 4, ID_LOG);
++    ui_text(14, 40, 1, ui_col.accent, "RADAR EVENTS (UPTIME, NEWEST FIRST)");
++    char b[64];
++    if (!st->nev) ui_text(14, 58, 1, ui_col.dim, "NONE YET");
++    for (int i = 0; i < st->nev; i++) {
++        const event_t *e = &st->ev[(st->evi - 1 - i + NEV) % NEV];
++        int64_t s = e->ms / 1000;
++        int ch = wifi_channel(e->khz);
++        snprintf(b, sizeof(b), "%02lld:%02lld:%02lld %8.3f %5.1fUS %3dDB CH%d %s", (long long)(s / 3600),
++                 (long long)(s / 60 % 60), (long long)(s % 60), e->khz / 1000.0, e->width_ns / 1000.0, e->db, ch,
++                 e->again ? "AGAIN" : "NEW");
++        ui_text(14, 56 + i * 16, 1, e->again ? ui_col.text : ui_col.peak, b);
++    }
++    ui_text(14, BTN_Y0 - 16, 1, ui_col.dim, "ALSO IN /RADAR/RADAR_LOG.CSV ON THE CARD");
++}
++
++static void build_scan(void) {
++    char b[64];
++    int idx[RDR_MAX_RADARS];
++    int n = listed(idx);
++    if (n)
++        snprintf(b, sizeof(b), "%d RADAR%s  SWEEP %u.%uS", n, n == 1 ? "" : "S", (unsigned)(st->sweep_ms / 1000),
++                 (unsigned)(st->sweep_ms % 1000 / 100));
++    else if (st->sweeps)
++        snprintf(b, sizeof(b), "NO RADAR PULSES YET  %u SWEEPS", (unsigned)st->sweeps);
++    else
++        snprintf(b, sizeof(b), "FIRST SWEEP...");
++    ui_text(4, HEAD_Y, 1, n ? ui_col.peak : ui_col.dim, b);
++    /* Wi-Fi channel numbers over the band strip */
++    static const int labels[] = {52, 60, 100, 108, 116, 124, 132, 140, 149, 157};
++    for (unsigned i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
++        snprintf(b, sizeof(b), "%d", labels[i]);
++        ui_text_center(x_of_khz((5000 + 5LL * labels[i]) * 1000), BAND_Y0 + 2, 1, ui_col.dim, b);
++    }
++    ui_text(2, BAND_Y0 + BAND_H - 9, 1, ui_col.dim, "5240");
++    ui_text(UI_W - 26, BAND_Y0 + BAND_H - 9, 1, ui_col.dim, "5800");
++    ui_text_center(x_of_khz(5290000), BAND_Y0 + BAND_H - 9, 1, ui_col.warn, "DFS");
++    ui_text_center(x_of_khz(5610000), BAND_Y0 + BAND_H - 9, 1, ui_col.warn, "DFS");
++    /* list */
++    int64_t now = now_ps();
++    for (int i = 0; i < n && i < LIST_N; i++) {
++        const rdr_radar_t *r = &st->scan.r[idx[i]];
++        int y = LIST_Y0 + i * LIST_ROW;
++        int ch = wifi_channel(r->freq_khz);
++        ui_hit(0, y, UI_W, y + LIST_ROW, ID_LIST + idx[i]);
++        /* "?" until a pulse interval confirms it (DETAIL measures one) */
++        snprintf(b, sizeof(b), "%.1f%s", r->freq_khz / 1000.0, r->pri_ns ? "" : "?");
++        ui_text(4, y + 4, 2, !r->pri_ns ? ui_col.dim : age_ms(r, now) < 10000 ? ui_col.peak : ui_col.text, b);
++        if (r->chirp_khz > 300 || r->chirp_khz < -300)
++            snprintf(b, sizeof(b), "%.1fUS CHIRP %.1fMHZ", r->width_ns / 1000.0, r->chirp_khz / 1000.0);
++        else
++            snprintf(b, sizeof(b), "%.1fUS PULSE", r->width_ns / 1000.0);
++        ui_text(96, y + 2, 1, ui_col.text, b);
++        if (r->pri_ns)
++            snprintf(b, sizeof(b), "PRI %uUS  CH%d%s", (unsigned)(r->pri_ns / 1000), ch, is_dfs(ch) ? " DFS" : "");
++        else
++            snprintf(b, sizeof(b), "CH%d%s  %u PULSES", ch, is_dfs(ch) ? " DFS" : "", (unsigned)r->pulses);
++        ui_text(96, y + 12, 1, ui_col.dim, b);
++        char age[16];
++        fmt_age(age, sizeof(age), age_ms(r, now));
++        snprintf(b, sizeof(b), "%dDB", level_db(r, false));
++        ui_text(UI_W - 4 - ui_text_width(b, 1), y + 2, 1, ui_col.text, b);
++        ui_text(UI_W - 4 - ui_text_width(age, 1), y + 12, 1, ui_col.dim, age);
++    }
++    if (n > LIST_N) {
++        snprintf(b, sizeof(b), "+%d MORE", n - LIST_N);
++        ui_text(UI_W - 4 - ui_text_width(b, 1), BTN_Y0 - 9, 1, ui_col.dim, b);
++    }
++    if (!n) {
++        ui_text(10, LIST_Y0 + 8, 1, ui_col.dim, "LISTENING FOR RADAR PULSES 5240-5800 MHZ.");
++        ui_text(10, LIST_Y0 + 22, 1, ui_col.dim, "A DISTANT RADAR SHOWS UP ONLY WHEN ITS");
++        ui_text(10, LIST_Y0 + 32, 1, ui_col.dim, "BEAM SWEEPS PAST: GIVE IT A FEW MINUTES.");
++        ui_text(10, LIST_Y0 + 46, 1, ui_col.dim, "SIM ADDS TWO TEST RADARS (5615, 5531).");
++    }
++    static const char *const lb[] = {"SPECTRUM", "SIM", "CLEAR", "LOG"};
++    buttons(lb, 4, (st->sim ? 2 : 0) | (st->log_open ? 8 : 0));
++    if (st->log_open) build_log();
++}
++
++static const rdr_radar_t *det_radar(void) {
++    const rdr_radar_t *best = NULL;
++    for (int k = 0; k < RDR_MAX_RADARS; k++) {
++        const rdr_radar_t *r = &st->det.r[k];
++        if (r->used && r->pulses >= 1 && (!best || r->pulses > best->pulses)) best = r;
++    }
++    return best;
++}
++
++static void build_detail(void) {
++    char b[64];
++    const rdr_radar_t *r = det_radar();
++    int64_t khz = r ? r->freq_khz : st->det_khz;
++    int ch = wifi_channel(khz);
++    snprintf(b, sizeof(b), "%.3f MHZ  WI-FI CH%d%s", khz / 1000.0, ch, is_dfs(ch) ? " (DFS)" : "");
++    ui_text(4, HEAD_Y, 1, ui_col.text, b);
++    int64_t now = now_ps();
++    if (!r) {
++        ui_text(UI_W - 4 - ui_text_width("WAITING", 1), HEAD_Y, 1, ui_col.warn, "WAITING");
++        ui_text(10, SHAPE_Y0 + 20, 1, ui_col.dim, "NO PULSES HERE YET.");
++        ui_text(10, SHAPE_Y0 + 32, 1, ui_col.dim, "WAITING FOR THE BEAM TO PASS...");
++    } else {
++        char age[16];
++        fmt_age(age, sizeof(age), age_ms(r, now));
++        ui_text(UI_W - 4 - ui_text_width(age, 1), HEAD_Y, 1, age_ms(r, now) < 3000 ? ui_col.peak : ui_col.dim, age);
++        /* shape caption */
++        if (r->chirp_khz > 300 || r->chirp_khz < -300)
++            snprintf(b, sizeof(b), "%.2fUS, CHIRP %+.2fMHZ", r->width_ns / 1000.0, r->chirp_khz / 1000.0);
++        else
++            snprintf(b, sizeof(b), "%.2fUS PULSE", r->width_ns / 1000.0);
++        ui_text(4, SHAPE_Y0 + 2, 1, ui_col.line, b);
++        snprintf(b, sizeof(b), "%.1fUS SHOWN", r->shape_ns * RDR_SHAPE / 1000.0);
++        ui_text(4, SHAPE_Y0 + SHAPE_H - 9, 1, ui_col.dim, b);
++        ui_text(SHAPE_X1 - 44, SHAPE_Y0 + 2, 1, ui_col.peak, "FREQ");
++        /* numbers */
++        int x = SHAPE_X1 + 6, y = SHAPE_Y0;
++        snprintf(b, sizeof(b), "PULSES %u", (unsigned)r->pulses);
++        ui_text(x, y, 1, ui_col.text, b);
++        if (r->pri_ns) {
++            snprintf(b, sizeof(b), "PRI %.1fUS", r->pri_ns / 1000.0);
++            ui_text(x, y + 12, 1, ui_col.text, b);
++            snprintf(b, sizeof(b), "PRF %uHZ", (unsigned)(1000000000u / r->pri_ns));
++            ui_text(x, y + 24, 1, ui_col.text, b);
++        } else {
++            ui_text(x, y + 12, 1, ui_col.dim, "PRI ...");
++        }
++        if (r->rot_ms)
++            snprintf(b, sizeof(b), "ROT %.1fS", r->rot_ms / 1000.0);
++        else
++            snprintf(b, sizeof(b), "ROT ... (%d)", r->rot_hits);
++        ui_text(x, y + 36, 1, r->rot_ms ? ui_col.text : ui_col.dim, b);
++        snprintf(b, sizeof(b), "PEAK %+dDB", level_db(r, false));
++        ui_text(x, y + 48, 1, ui_col.text, b);
++        snprintf(b, sizeof(b), "LAST %+dDB%s", level_db(r, true), r->clipped ? " CLIP" : "");
++        ui_text(x, y + 60, 1, ui_col.dim, b);
++    }
++    ui_text(4, HIST_Y0 - 10, 1, ui_col.dim, "LEVEL OVER NOISE, LAST 64 S (BEAM PASSES)");
++    if (st->sim) ui_text(UI_W - 4 - ui_text_width("SIM", 1), HIST_Y0 - 10, 1, ui_col.warn, "SIM");
++    static const char *const lb[] = {"SCAN", "SIM", "CLEAR"};
++    buttons(lb, 3, st->sim ? 2 : 0);
++}
++
++static void radar_build(void) {
++    ui_text(64, 15, 1, ui_col.accent, st->mode == M_DETAIL ? "DETAIL" : "SCAN 5240-5800");
++    if (st->sim) ui_text(160, 15, 1, ui_col.warn, "SIM");
++    if (st->mode == M_DETAIL)
++        build_detail();
++    else
++        build_scan();
++}
++
++static void render_scan(int y, uint16_t *row) {
++    uint16_t bg = ui_col.bg;
++    if (y >= BAND_Y0 && y < BAND_Y0 + BAND_H) {
++        int h = BAND_Y0 + BAND_H - y; /* 1..BAND_H */
++        int64_t t = ui_now_ms();
++        for (int x = 0; x < UI_W; x++) {
++            int64_t khz = SCAN_LO * 1000LL + (int64_t)x * (SCAN_HI - SCAN_LO) * 1000 / UI_W;
++            int ch = wifi_channel(khz);
++            uint16_t c = bg;
++            if (ch) c = is_dfs(ch) ? ((ch / 4) & 1 ? ui_rgb(40, 18, 18) : ui_rgb(30, 12, 12))
++                                   : ((ch / 4) & 1 ? ui_rgb(18, 22, 32) : ui_rgb(12, 16, 24));
++            int64_t age = t - st->col_ms[x];
++            if (st->col_ms[x] && age < 60000) {
++                int v = st->col_lvl[x] * (BAND_H - 12) / 40 + 4;
++                if (h <= v) {
++                    int a = age < 3000 ? 255 : age < 15000 ? 180 : 100;
++                    c = ui_heat(a);
++                }
++            }
++            row[x] = c;
++        }
++        return;
++    }
++    for (int x = 0; x < UI_W; x++) row[x] = y >= BTN_Y0 ? ui_col.tool : bg;
++    if (y >= LIST_Y0 && y < LIST_Y0 + LIST_N * LIST_ROW && (y - LIST_Y0) % LIST_ROW == LIST_ROW - 1)
++        for (int x = 0; x < UI_W; x++) row[x] = ui_col.grid;
++}
++
++static void render_detail(int y, uint16_t *row) {
++    uint16_t bg = ui_col.bg;
++    for (int x = 0; x < UI_W; x++) row[x] = y >= BTN_Y0 ? ui_col.tool : bg;
++    const rdr_radar_t *r = det_radar();
++    if (!r) return;
++    if (y >= SHAPE_Y0 + 12 && y < SHAPE_Y0 + SHAPE_H - 12) {
++        /* pulse shape: power filled from the bottom, frequency as dots around the middle */
++        int ph = SHAPE_H - 24, ry = SHAPE_Y0 + SHAPE_H - 12 - y; /* 1..ph from the bottom */
++        int fspan = r->chirp_khz > 300 || r->chirp_khz < -300 ? abs((int)r->chirp_khz) : 1000; /* kHz over the plot */
++        for (int x = 0; x < SHAPE_X1; x++) {
++            int k = x * RDR_SHAPE / SHAPE_X1;
++            int v = r->shape_p[k] * ph / 1000;
++            if (ry <= v) row[x] = ui_col.fill;
++            if (ry == v || ry == v + 1) row[x] = ui_col.line;
++            if (r->shape_khz[k] != INT16_MIN) {
++                int fy = ph / 2 + r->shape_khz[k] * (ph - 4) / (2 * fspan);
++                if (ry == fy) row[x] = ui_col.peak;
++            }
++            if (ry == ph / 2 && (x & 3) == 0) row[x] = ui_col.grid;
++        }
++        return;
++    }
++    if (y >= HIST_Y0 && y < HIST_Y0 + HIST_H) {
++        int ry = HIST_Y0 + HIST_H - y; /* 1..HIST_H */
++        for (int x = 0; x < UI_W; x++) {
++            int64_t bin = r->hist_last - (UI_W - 1 - x) * RDR_HIST / UI_W;
++            int v = bin >= 0 ? r->hist[bin % RDR_HIST] : 0; /* half dB */
++            int hpx = v * HIST_H / 100;                   /* 50 dB full height */
++            uint16_t c = (x % 32 == 0 && (ry & 3) == 0) ? ui_col.grid : bg;
++            if (v && ry <= hpx) c = ui_heat(120 + v * 2 > 255 ? 255 : 120 + v * 2);
++            row[x] = c;
++        }
++    }
++}
++
++static void radar_render_row(int y, uint16_t *row) {
++    if (st->mode == M_DETAIL)
++        render_detail(y, row);
++    else
++        render_scan(y, row);
++}
++
++static void enter_detail(int slot) {
++    const rdr_radar_t *r = &st->scan.r[slot];
++    st->mode = M_DETAIL;
++    st->det_slot = slot;
++    st->det_khz = r->freq_khz;
++    st->det_t0_ms = ui_now_ms();
++    rdr_track_init(&st->det);
++    ESP_LOGI(TAG, "detail %.3f MHz", r->freq_khz / 1000.0);
++}
++
++static void radar_tap(int id, int x, int y) {
++    (void)x;
++    (void)y;
++    if (st->mode == M_SCAN && st->log_open) {
++        st->log_open = false;
++        return;
++    }
++    if (st->mode == M_SCAN) {
++        if (id >= ID_LIST && id < ID_LIST + RDR_MAX_RADARS) {
++            enter_detail(id - ID_LIST);
++            return;
++        }
++        switch (id - ID_BTN) {
++        case 0: ui_exit_plugin(); break;
++        case 1:
++            st->sim = !st->sim;
++            ui_message(st->sim ? "SIM: TEST RADARS 5615, 5531" : "SIM OFF");
++            break;
++        case 2:
++            rdr_track_init(&st->scan);
++            memset(st->col_ms, 0, sizeof(st->col_ms));
++            memset(st->last_heard_ms, 0, sizeof(st->last_heard_ms));
++            st->sweeps = 0;
++            break;
++        case 3: st->log_open = true; break;
++        }
++        return;
++    }
++    switch (id - ID_BTN) {
++    case 0: st->mode = M_SCAN; break;
++    case 1: st->sim = !st->sim; break;
++    case 2: rdr_track_init(&st->det); break;
++    }
++}
++
++const plugin_t plugin_radar = {
++    .name = "RADAR",
++    .note = "5 GHZ RADAR / DFS",
++    .frame_us = 110000,
++    .start = radar_start,
++    .stop = radar_stop,
++    .plan = radar_plan,
++    .process = radar_process,
++    .build = radar_build,
++    .render_row = radar_render_row,
++    .tap = radar_tap,
++};
+diff --git a/main/cyd/rdr_dsp.c b/main/cyd/rdr_dsp.c
+new file mode 100644
+index 0000000..a9dd746
+--- /dev/null
++++ b/main/cyd/rdr_dsp.c
+@@ -0,0 +1,647 @@
++/* Pulsed-radar detection and tracking. See rdr_dsp.h. */
++#include "rdr_dsp.h"
++
++#include <math.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "fpv_dsp.h" /* fpv_atan2 */
++
++#ifdef ESP_PLATFORM
++#include "esp_heap_caps.h"
++#define RDR_ALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM)
++#else
++#define RDR_ALLOC(n) malloc(n)
++#endif
++
++static inline int sext10(uint32_t v) {
++    return (int)((v & 0x3ffu) ^ 0x200u) - 0x200;
++}
++
++int rdr_db4(uint64_t p) {
++    if (!p) return -2000;
++    int k = 63 - __builtin_clzll(p);
++    uint32_t m = k >= 8 ? (uint32_t)(p >> (k - 8)) & 255 : (uint32_t)(p << (8 - k)) & 255;
++    int32_t l2 = k * 256 + (int32_t)m; /* log2 in Q8, linear mantissa (within 0.3 dB) */
++    return (int)((l2 * 3083) >> 16);   /* * 40*log10(2) / 256 */
++}
++
++static int cmp_u32(const void *a, const void *b) {
++    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
++    return x < y ? -1 : x > y;
++}
++
++typedef struct {
++    const uint32_t *w;
++    int mi, mq;
++} iq_t;
++
++static inline uint32_t pw_at(const iq_t *q, unsigned j, int *ii, int *qq) {
++    int i = sext10(q->w[j]) - q->mi, v = q->mq - sext10(q->w[j] >> 10); /* the dump stores -Q */
++    if (ii) {
++        *ii = i;
++        *qq = v;
++    }
++    return (uint32_t)(i * i + v * v);
++}
++
++/* Analyse one burst [a, b); returns true when it is radar-like. L: power
++ * smoothing length (about 0.2 us). */
++static bool analyse_run(const iq_t *q, unsigned n, unsigned fs, unsigned a, unsigned b, unsigned L, uint32_t noise,
++                        rdr_pulse_t *out) {
++    unsigned lo = a > L ? a - L : 0, hi = b + L < n ? b + L : n;
++    /* smoothed power: mean over the L samples ending at j */
++    uint32_t peak = 0;
++    bool clipped = false;
++    uint64_t box = 0;
++    for (unsigned j = lo; j < hi; j++) {
++        box += pw_at(q, j, NULL, NULL);
++        if (j >= lo + L) box -= pw_at(q, j - L, NULL, NULL);
++        if (j + 1 >= lo + L && box / L > peak) peak = (uint32_t)(box / L);
++        int si = sext10(q->w[j]), sq = sext10(q->w[j] >> 10);
++        if (si >= 510 || si <= -511 || sq >= 510 || sq <= -511) clipped = true;
++    }
++    if (!peak) return false;
++    /* half-power width and rising edge on the smoothed power (the box delays it by (L-1)/2) */
++    unsigned nhalf = 0;
++    int first = -1, last = -1;
++    uint32_t prev = 0;
++    int32_t start_q8 = 0;
++    box = 0;
++    for (unsigned j = lo; j < hi; j++) {
++        box += pw_at(q, j, NULL, NULL);
++        if (j >= lo + L) box -= pw_at(q, j - L, NULL, NULL);
++        if (j + 1 < lo + L) continue;
++        uint32_t m = (uint32_t)(box / L);
++        if (m * 2 >= peak) {
++            nhalf++;
++            last = (int)j - (int)(L - 1) / 2;
++            if (first < 0) {
++                first = (int)j;
++                start_q8 = (int32_t)(j << 8);
++                if (m > prev) start_q8 -= (int32_t)((uint64_t)(m - peak / 2) * 256 / (m - prev));
++                start_q8 -= (int32_t)((L - 1) * 128);
++            }
++        }
++        prev = m;
++    }
++    if (first < 0) return false;
++    first -= (int)(L - 1) / 2;
++    out->width_ns = (int32_t)((uint64_t)nhalf * 1000000000u / fs);
++    out->start_q8 = start_q8;
++    out->peak = peak;
++    out->clipped = clipped;
++    if (out->width_ns < 750) return false; /* DFS test radars start at 0.8 us (ETSI) or 1 us (FCC); Wi-Fi scraps are shorter */
++    /* a pulse is one block of power: OFDM's scattered peaks are not */
++    if (nhalf * 10 < (unsigned)(last - first + 1) * 7) return false;
++    /* envelope over the whole burst, frequency where the signal is strong */
++    uint64_t sp = 0, sp2 = 0;
++    int64_t sx = 0, sy = 0, sxy = 0, sxx = 0, syy = 0;
++    int nf = 0;
++    int pi = 0, pq = 0;
++    uint32_t pprev = 0;
++    unsigned c0 = (unsigned)first, c1 = (unsigned)last + 1; /* the half-power core */
++    if (c1 - c0 > 4) {
++        c0++;
++        c1--;
++    }
++    for (unsigned j = c0; j < c1; j++) {
++        uint32_t p4 = pw_at(q, j, NULL, NULL) >> 4;
++        sp += p4;
++        sp2 += (uint64_t)p4 * p4;
++    }
++    for (unsigned j = c0 > 0 ? c0 - 1 : 0; j < c1; j++) {
++        int i, v;
++        uint32_t p = pw_at(q, j, &i, &v);
++        if (j >= c0 && p * 4 >= peak && pprev * 4 >= peak) {
++            int32_t re = i * pi + v * pq, im = v * pi - i * pq;
++            int64_t khz = (int64_t)fpv_atan2(im, re) * fs / 65536 / 1000;
++            int64_t x = (int64_t)j - first;
++            sx += x;
++            sy += khz;
++            sxy += x * khz;
++            sxx += x * x;
++            syy += khz * khz;
++            nf++;
++        }
++        pi = i;
++        pq = v;
++        pprev = p;
++    }
++    unsigned len = c1 - c0;
++    (void)a;
++    (void)b;
++    out->env_x100 = sp ? (int)(100.0 * len * (double)sp2 / ((double)sp * (double)sp)) : 999;
++    if (nf < 2) {
++        out->freq_hz = nf ? (int32_t)(sy * 1000) : 0;
++        out->chirp_hz = 0;
++        out->spread_hz = 0;
++    } else {
++        double N = nf, mx = sx / N, my = sy / N;
++        double cxx = sxx - sx * mx, cxy = sxy - sx * my, cyy = syy - sy * my;
++        double slope = cxx > 0 ? cxy / cxx : 0; /* kHz per sample */
++        double res = (cyy - slope * cxy) / N;
++        out->freq_hz = (int32_t)(my * 1000);
++        out->chirp_hz = (int32_t)(slope * nhalf * 1000);
++        out->spread_hz = (int32_t)(sqrt(res > 0 ? res : 0) * 1000);
++    }
++    /* Radar: a constant envelope and a steady (or straight-line swept)
++     * frequency, as far as the noise allows. With a per-sample signal-to-noise
++     * ratio r, a constant carrier plus noise has E p^2 / (E p)^2 =
++     * (r^2 + 4r + 2) / (r + 1)^2, and its sample-to-sample phase wanders by
++     * about 1/sqrt(r) rad. Wi-Fi and other OFDM fluctuate far more than that
++     * once they are strong; even a few of their subcarriers (the edge of a
++     * Wi-Fi channel at the filter's edge) do. */
++    double r = noise ? (double)peak / noise - 1 : 1000;
++    if (r < 1) r = 1;
++    double env_exp = (r * r + 4 * r + 2) / ((r + 1) * (r + 1));
++    double spread_exp = 1.4 * fs / (2 * M_PI * sqrt(r)); /* rms, samples down to a quarter of the peak */
++    return out->env_x100 < env_exp * 100 + 12 && out->spread_hz < spread_exp * 1.5 + 300000;
++}
++
++void rdr_find_pulses(const uint32_t *w, unsigned n, unsigned fs, rdr_snap_t *s) {
++    memset(s, 0, sizeof(*s));
++    if (n < 256) return;
++    int32_t si = 0, sq = 0;
++    for (unsigned j = 0; j < n; j++) {
++        si += sext10(w[j]);
++        sq += sext10(w[j] >> 10);
++    }
++    iq_t q = {w, si / (int)n, sq / (int)n};
++    s->mean_i = q.mi;
++    s->mean_q = q.mq;
++    /* noise: 30th percentile of the block means (pulses and bursts are rare) */
++    static uint32_t *blk;
++    if (!blk && !(blk = RDR_ALLOC(256 * sizeof(uint32_t)))) return;
++    unsigned nb = n / 64 > 256 ? 256 : n / 64, bl = n / nb;
++    for (unsigned b = 0; b < nb; b++) {
++        uint64_t acc = 0;
++        for (unsigned j = b * bl; j < (b + 1) * bl; j++) acc += pw_at(&q, j, NULL, NULL);
++        blk[b] = (uint32_t)(acc / bl);
++    }
++    qsort(blk, nb, sizeof(blk[0]), cmp_u32);
++    uint32_t noise = blk[nb * 3 / 10];
++    if (noise < 1) noise = 1;
++    s->noise = noise;
++    /* bursts: power averaged over about 0.2 us, well over the noise. Longer
++     * averages fluctuate less, so they can use a lower threshold for the same
++     * (negligible) false-alarm rate. */
++    unsigned L = fs / 5000000;
++    if (L < 4) L = 4;
++    if (L > 16) L = 16;
++    uint32_t on_f = L >= 16 ? 5 : L >= 8 ? 6 : 8, off_f = L >= 16 ? 2 : 3;
++    uint64_t on = (uint64_t)noise * L * on_f, off = (uint64_t)noise * L * off_f;
++    uint32_t ring[16] = {0};
++    uint64_t box = 0;
++    bool in = false;
++    unsigned a = 0;
++    unsigned max_len = (unsigned)((uint64_t)fs * 150 / 1000000); /* 150 us */
++    for (unsigned j = 0; j < n; j++) {
++        uint32_t p = pw_at(&q, j, NULL, NULL);
++        box = box + p - ring[j % L];
++        ring[j % L] = p;
++        if (j + 1 < L) continue;
++        if (!in && box >= on) {
++            in = true;
++            a = j + 1 - L;
++        } else if (in && box < off) {
++            in = false;
++            unsigned b = j;
++            if (a <= L) continue; /* began before the snapshot */
++            if (b - a > max_len) {
++                s->rejected++;
++                continue;
++            }
++            rdr_pulse_t pl;
++            if (s->n < RDR_MAX_PULSES && analyse_run(&q, n, fs, a, b, L, noise, &pl))
++                s->p[s->n++] = pl;
++            else
++                s->rejected++;
++        }
++    }
++}
++
++/* ---------- tracker ---------- */
++
++void rdr_track_init(rdr_track_t *t) {
++    memset(t, 0, sizeof(*t));
++    t->match_khz = 3000;
++}
++
++static void shape_capture(rdr_radar_t *r, const rdr_pulse_t *p, const uint32_t *w, unsigned n, unsigned fs,
++                          int mi, int mq, int64_t t_ps) {
++    int64_t width_s = (int64_t)p->width_ns * fs / 1000000000;
++    if (width_s < 2) width_s = 2;
++    int64_t span = width_s * 5 / 2;
++    int64_t min_span = (int64_t)fs * 3 / 2000000; /* at least 1.5 us */
++    if (span < min_span) span = min_span;
++    int64_t s0 = (p->start_q8 >> 8) - (span - width_s) / 2;
++    if (s0 < 1) s0 = 1;
++    if (s0 + span > (int64_t)n) span = (int64_t)n - s0;
++    if (span < RDR_SHAPE) span = RDR_SHAPE; /* at least a sample per point */
++    if (s0 + span > (int64_t)n) return;
++    iq_t q = {w, mi, mq};
++    for (int k = 0; k < RDR_SHAPE; k++) {
++        unsigned j0 = (unsigned)(s0 + span * k / RDR_SHAPE), j1 = (unsigned)(s0 + span * (k + 1) / RDR_SHAPE);
++        uint64_t acc = 0;
++        int64_t fk = 0;
++        int nfk = 0;
++        for (unsigned j = j0; j < j1; j++) {
++            int i, v, i0, v0;
++            uint32_t pp = pw_at(&q, j, &i, &v), p0 = pw_at(&q, j - 1, &i0, &v0);
++            acc += pp;
++            if (pp * 8 >= p->peak && p0 * 8 >= p->peak) {
++                fk += (int64_t)fpv_atan2(v * i0 - i * v0, i * i0 + v * v0) * fs / 65536 / 1000;
++                nfk++;
++            }
++        }
++        unsigned cnt = j1 > j0 ? j1 - j0 : 1;
++        r->shape_p[k] = (int16_t)(acc / cnt * 1000 / p->peak);
++        int64_t rel = nfk ? fk / nfk - p->freq_hz / 1000 : 0; /* against the pulse's mean frequency */
++        r->shape_khz[k] = nfk ? (int16_t)(rel > 32000 ? 32000 : rel < -32000 ? -32000 : rel) : INT16_MIN;
++    }
++    r->shape_ns = (int32_t)(span * 1000000000 / fs / RDR_SHAPE);
++    r->shape_peak = p->peak;
++    r->shape_ps = t_ps;
++}
++
++int rdr_track_feed(rdr_track_t *t, const rdr_snap_t *s, const uint32_t *w, unsigned n, unsigned fs, int64_t lo_khz,
++                   int32_t accept_khz, int64_t t0_ps) {
++    int created = -1;
++    int64_t sample_ps = 1000000000000LL / fs;
++    const int64_t bin_ps = (int64_t)RDR_HIST_MS * 1000000000LL;
++    for (int i = 0; i < s->n; i++) {
++        const rdr_pulse_t *p = &s->p[i];
++        if (p->freq_hz > accept_khz * 1000 || p->freq_hz < -accept_khz * 1000) continue;
++        int64_t f = lo_khz + p->freq_hz / 1000;
++        int64_t tp = t0_ps + (int64_t)p->start_q8 * sample_ps / 256;
++        int best = -1;
++        int64_t bd = t->match_khz + 1;
++        for (int k = 0; k < RDR_MAX_RADARS; k++) {
++            if (!t->r[k].used) continue;
++            int64_t d = llabs(t->r[k].freq_khz - f);
++            if (d < bd) {
++                bd = d;
++                best = k;
++            }
++        }
++        if (best < 0) {
++            /* a free slot, else the radar heard least recently */
++            for (int k = 0; k < RDR_MAX_RADARS && best < 0; k++)
++                if (!t->r[k].used) best = k;
++            if (best < 0) {
++                best = 0;
++                for (int k = 1; k < RDR_MAX_RADARS; k++)
++                    if (t->r[k].last_ps < t->r[best].last_ps) best = k;
++            }
++            rdr_radar_t *r = &t->r[best];
++            memset(r, 0, sizeof(*r));
++            r->used = true;
++            r->freq_khz = f;
++            r->width_ns = p->width_ns;
++            r->chirp_khz = p->chirp_hz / 1000;
++            r->first_ps = tp;
++            r->hist_last = tp / bin_ps;
++            created = best;
++        }
++        rdr_radar_t *r = &t->r[best];
++        /* shape from the strong pulses only: weak ones (sidelobes near the
++         * noise) come out in fragments */
++        if (r->pulses && p->peak * 4 >= r->peak) {
++            r->freq_khz += (f - r->freq_khz) / 8;
++            r->width_ns += (p->width_ns - r->width_ns) / 4;
++            r->chirp_khz += (p->chirp_hz / 1000 - r->chirp_khz) / 4;
++        } else if (r->pulses && p->peak > r->peak * 4) {
++            r->freq_khz = f; /* much stronger than all before: start over */
++            r->width_ns = p->width_ns;
++            r->chirp_khz = p->chirp_hz / 1000;
++        }
++        r->pulses++;
++        r->seen = true;
++        if (p->peak * 4 >= r->peak) { /* within 6 dB of the strongest: weaker ones break up in the noise */
++            r->strong++;
++            if (r->strong == 1 || (p->width_ns * 4 >= r->width_ns * 3 && p->width_ns * 3 <= r->width_ns * 4)) r->steady++;
++        }
++        if (p->peak > r->peak) r->peak = p->peak;
++        r->last_peak = p->peak;
++        r->noise = s->noise;
++        r->clipped |= p->clipped;
++        r->last_ps = tp;
++        r->t_ps[r->ti] = tp;
++        r->ti = (r->ti + 1) % RDR_TIMES;
++        if (r->nt < RDR_TIMES) r->nt++;
++        /* level history */
++        int64_t bin = tp / bin_ps;
++        if (bin > r->hist_last) {
++            int64_t clear = bin - r->hist_last;
++            if (clear > RDR_HIST) clear = RDR_HIST;
++            for (int64_t b = 1; b <= clear; b++) r->hist[(r->hist_last + b) % RDR_HIST] = 0;
++            r->hist_last = bin;
++        }
++        if (bin > r->hist_last - RDR_HIST) {
++            int lvl = (rdr_db4(p->peak) - rdr_db4(s->noise)) / 2;
++            lvl = lvl < 1 ? 1 : lvl > 255 ? 255 : lvl;
++            uint8_t *h = &r->hist[bin % RDR_HIST];
++            if (lvl > *h) *h = (uint8_t)lvl;
++        }
++        /* keep the shape of a strong pulse */
++        if (p->peak * 2 >= r->shape_peak || tp - r->shape_ps > 3000000000000LL)
++            shape_capture(r, p, w, n, fs, s->mean_i, s->mean_q, tp);
++    }
++    /* Remember the snapshots around this radar's pulses: the PRI is judged
++     * against the lags that pairs of them could show. Snapshots far from any
++     * pulse (between the beam's passes) say nothing about it. */
++    const int64_t near_ps = 40000000000LL; /* 40 ms, as the PRI histogram */
++    int32_t len_ns = (int32_t)((int64_t)n * 1000000000 / fs);
++    for (int k = 0; k < RDR_MAX_RADARS; k++) {
++        rdr_radar_t *r = &t->r[k];
++        if (!r->used || llabs(r->freq_khz - lo_khz) > accept_khz) continue;
++        bool seen = r->seen;
++        r->seen = false;
++        if (seen) {
++            for (int i = 0; i < r->npend; i++)
++                if (r->pend_ps[i] > t0_ps - near_ps) {
++                    r->win_ps[r->wi] = r->pend_ps[i];
++                    r->win_len_ns[r->wi] = r->pend_len[i];
++                    r->win_pulse[r->wi] = false;
++                    r->wi = (r->wi + 1) % RDR_WINDOWS;
++                    if (r->nw < RDR_WINDOWS) r->nw++;
++                }
++            r->npend = 0;
++            r->keep_until_ps = t0_ps + near_ps;
++        }
++        if (seen || t0_ps < r->keep_until_ps) {
++            r->win_ps[r->wi] = t0_ps;
++            r->win_len_ns[r->wi] = len_ns;
++            r->win_pulse[r->wi] = seen;
++            r->wi = (r->wi + 1) % RDR_WINDOWS;
++            if (r->nw < RDR_WINDOWS) r->nw++;
++        } else {
++            if (r->npend == 4) {
++                memmove(r->pend_ps, r->pend_ps + 1, 3 * sizeof(r->pend_ps[0]));
++                memmove(r->pend_len, r->pend_len + 1, 3 * sizeof(r->pend_len[0]));
++                r->npend = 3;
++            }
++            r->pend_ps[r->npend] = t0_ps;
++            r->pend_len[r->npend++] = len_ns;
++        }
++    }
++    return created;
++}
++
++#define PRI_BIN_NS 4000
++#define PRI_BINS   10000 /* 40 ms: on the board DETAIL snapshots come about 10 ms apart */
++#define PRI_TOL    6    /* +-24 us: capture times are only known to some us */
++#define PRI_MIN_US 150 /* PRF 6.7 kHz: weather and DFS radars stay below */
++#define PRI_MAX_US 5000
++
++/* Window sum over bins c-TOL..c+TOL from a prefix-sum array (two reads). */
++static inline int64_t wsum(const int32_t *cum, int c) {
++    int lo = c - PRI_TOL, hi = c + PRI_TOL + 1;
++    if (lo < 1) lo = 1; /* bin 0 (pairs under 4 us apart) says nothing */
++    if (hi > PRI_BINS) hi = PRI_BINS;
++    return lo < hi ? cum[hi] - cum[lo] : 0;
++}
++
++/* Pairs found at the multiples of p_us, against the pairs of observation
++ * windows that could have shown a pair there (x 10^6). Candidates step by
++ * 1 us so that their multiples don't drift off the 4 us bins. */
++static int64_t pri_ratio(const int32_t *ch, const int32_t *cc, int p_us, int64_t *support) {
++    int64_t sh = 0, sc = 0;
++    for (int k = 1;; k++) {
++        int c = (k * p_us * 1000 + PRI_BIN_NS / 2) / PRI_BIN_NS;
++        if (c + PRI_TOL >= PRI_BINS) break;
++        sh += wsum(ch, c);
++        sc += wsum(cc, c);
++    }
++    if (support) *support = sh;
++    return sc ? sh * 1000000 / sc : 0;
++}
++
++void rdr_track_estimate(rdr_radar_t *r) {
++    if (r->pulses == r->est_pulses) return; /* nothing new since the last time */
++    r->est_pulses = r->pulses;
++    /* ~250 KB of work space: on the C5 it must not be static (internal RAM
++     * ends at the RF dump bank), so it comes from the heap (PSRAM there) */
++    enum { NP = PRI_MAX_US + 1 };
++    static int32_t *hit, *cov, *ch, *cc, *sup;
++    static int64_t *ratio;
++    if (!hit) {
++        hit = RDR_ALLOC(PRI_BINS * sizeof(int32_t));
++        cov = RDR_ALLOC((PRI_BINS + 1) * sizeof(int32_t));
++        ch = RDR_ALLOC((PRI_BINS + 1) * sizeof(int32_t));
++        cc = RDR_ALLOC((PRI_BINS + 1) * sizeof(int32_t));
++        sup = RDR_ALLOC(NP * sizeof(int32_t));
++        ratio = RDR_ALLOC(NP * sizeof(int64_t));
++        if (!hit || !cov || !ch || !cc || !sup || !ratio) {
++            hit = NULL;
++            return;
++        }
++    }
++    memset(hit, 0, PRI_BINS * sizeof(int32_t));
++    memset(cov, 0, (PRI_BINS + 1) * sizeof(int32_t));
++    /* Times as 32-bit microseconds from the oldest window, sorted, so the
++     * pair loops stop at 40 ms and need no 64-bit division (software on the
++     * C5's RV32). */
++    static int32_t *wt, *wl, *pt;
++    static uint8_t *wp;
++    static int64_t *pn64;
++    if (!wt) {
++        wt = RDR_ALLOC(RDR_WINDOWS * sizeof(int32_t));
++        wl = RDR_ALLOC(RDR_WINDOWS * sizeof(int32_t));
++        wp = RDR_ALLOC(RDR_WINDOWS);
++        pt = RDR_ALLOC(RDR_TIMES * sizeof(int32_t));
++        pn64 = RDR_ALLOC(RDR_TIMES * sizeof(int64_t));
++        if (!wt || !wl || !wp || !pt || !pn64) {
++            wt = NULL;
++            return;
++        }
++    }
++    int64_t oldest = INT64_MAX;
++    for (int i = 0; i < r->nw; i++)
++        if (r->win_ps[i] < oldest) oldest = r->win_ps[i];
++    int nw = 0, np = 0;
++    for (int i = 0; i < r->nw; i++) {
++        int64_t us = (r->win_ps[i] - oldest) / 1000000;
++        if (us > INT32_MAX / 2) continue;
++        int k = nw++;
++        while (k > 0 && wt[k - 1] > (int32_t)us) { /* insertion sort, nearly sorted already */
++            wt[k] = wt[k - 1];
++            wl[k] = wl[k - 1];
++            wp[k] = wp[k - 1];
++            k--;
++        }
++        wt[k] = (int32_t)us;
++        wl[k] = r->win_len_ns[i] / 1000;
++        wp[k] = r->win_pulse[i];
++    }
++    for (int i = 0; i < r->nt; i++) {
++        if (r->t_ps[i] < oldest) continue;
++        int64_t ns = (r->t_ps[i] - oldest) / 1000;
++        if (ns / 1000 > INT32_MAX / 2) continue;
++        int k = np++;
++        while (k > 0 && pn64[k - 1] > ns) {
++            pn64[k] = pn64[k - 1];
++            pt[k] = pt[k - 1];
++            k--;
++        }
++        pn64[k] = ns;
++        pt[k] = (int32_t)(ns / 1000);
++    }
++    const int32_t span_us = PRI_BINS * (PRI_BIN_NS / 1000);
++    /* pulse pairs */
++    for (int i = 0; i < np; i++)
++        for (int j = i + 1; j < np; j++) {
++            int32_t d = pt[j] - pt[i];
++            if (d >= span_us) break;
++            if (d > 0) hit[d >> 2]++; /* 4 us bins */
++        }
++    /* observable lags: each pair of observation windows covers a range of lags */
++    for (int i = 0; i < nw; i++)
++        for (int j = i; j < nw; j++) {
++            int32_t g = wt[j] - wt[i];
++            if (g > span_us + 1000) break;
++            if (!wp[i] && !wp[j]) continue;
++            int32_t lo = g - wl[i], hi = g + wl[j];
++            if (lo < 0) lo = 0;
++            int32_t b0 = lo >> 2, b1 = hi >> 2;
++            if (b0 >= PRI_BINS) continue;
++            if (b1 >= PRI_BINS) b1 = PRI_BINS - 1;
++            cov[b0]++;
++            cov[b1 + 1]--;
++        }
++    for (int b = 1; b < PRI_BINS; b++) cov[b] += cov[b - 1];
++    /* prefix sums, then every candidate once */
++    ch[0] = cc[0] = 0;
++    for (int b = 0; b < PRI_BINS; b++) {
++        ch[b + 1] = ch[b] + hit[b];
++        cc[b + 1] = cc[b] + cov[b];
++    }
++    int64_t best = 0;
++    for (int p = PRI_MIN_US; p <= PRI_MAX_US; p++) {
++        int64_t s;
++        ratio[p] = pri_ratio(ch, cc, p, &s);
++        sup[p] = (int32_t)(s > INT32_MAX ? INT32_MAX : s);
++        if (sup[p] >= 6 && ratio[p] > best) best = ratio[p];
++    }
++    r->pri_ns = 0;
++    r->pri_support = 0;
++    int pick = 0;
++    if (best) {
++        /* every multiple of the PRI scores about as well: take the shortest that does */
++        for (int p = PRI_MIN_US; p <= PRI_MAX_US && !pick; p++) {
++            if (sup[p] >= 6 && ratio[p] * 100 >= best * 65) {
++                pick = p;
++                for (int q = p + 1; q <= p + 16 && q <= PRI_MAX_US; q++)
++                    if (ratio[q] > ratio[pick]) pick = q;
++            }
++        }
++    }
++    if (pick) {
++        /* refine: mean of d/k over the pairs that agree */
++        int64_t acc = 0;
++        int cnt = 0;
++        for (int i = 0; i < np; i++)
++            for (int j = i + 1; j < np; j++) {
++                int32_t d = pt[j] - pt[i];
++                if (d >= span_us) break;
++                int32_t k = (d + pick / 2) / pick;
++                if (k < 1 || abs(d - k * pick) > PRI_TOL * (PRI_BIN_NS / 1000)) continue;
++                acc += (pn64[j] - pn64[i]) * 1000 / k; /* ps, few pairs */
++                cnt++;
++            }
++        if (cnt >= 6) {
++            r->pri_ns = (uint32_t)(acc / cnt / 1000);
++            r->pri_support = cnt;
++        }
++    }
++    /* rotation: the main beam passes show as level peaks at a regular interval */
++    int maxl = 0;
++    for (int b = 0; b < RDR_HIST; b++)
++        if (r->hist[b] > maxl) maxl = r->hist[b];
++    r->rot_ms = 0;
++    r->rot_hits = 0;
++    if (maxl < 12) return; /* need 6 dB over the noise */
++    int thr = maxl - 12;
++    if (thr < 6) thr = 6;
++    int centres[64], nc = 0;
++    int64_t csum = 0, cw = 0;
++    int gap = 99;
++    for (int k = 0; k < RDR_HIST; k++) {
++        int64_t bin = r->hist_last - (RDR_HIST - 1) + k;
++        int v = bin >= 0 ? r->hist[bin % RDR_HIST] : 0;
++        if (v >= thr) {
++            if (gap > 2 && cw) {
++                if (nc < 64) centres[nc++] = (int)(csum / cw);
++                csum = cw = 0;
++            }
++            csum += (int64_t)k * v;
++            cw += v;
++            gap = 0;
++        } else {
++            gap++;
++        }
++    }
++    if (cw && nc < 64) centres[nc++] = (int)(csum / cw);
++    r->rot_hits = nc;
++    if (nc < 3) return;
++    int iv[63], ni = 0;
++    for (int i = 1; i < nc; i++)
++        if (centres[i] - centres[i - 1] >= 10) iv[ni++] = centres[i] - centres[i - 1]; /* >= 2 s */
++    if (ni < 2) return;
++    for (int i = 1; i < ni; i++)
++        for (int j = i; j > 0 && iv[j] < iv[j - 1]; j--) {
++            int x = iv[j];
++            iv[j] = iv[j - 1];
++            iv[j - 1] = x;
++        }
++    int med = iv[ni / 2], agree = 0;
++    for (int i = 0; i < ni; i++)
++        if (abs(iv[i] - med) * 5 <= med) agree++;
++    if (agree * 2 > ni) r->rot_ms = (uint32_t)med * RDR_HIST_MS;
++}
++
++/* ---------- simulated radar ---------- */
++
++static int16_t *sinr;
++static bool sinr_ready;
++
++void rdr_sim_add(const rdr_sim_t *r, uint32_t *w, unsigned n, unsigned fs, int64_t lo_khz, int32_t rx_half_khz,
++                 int64_t t0_ps) {
++    if (!sinr_ready) {
++        if (!sinr && !(sinr = RDR_ALLOC(1024 * sizeof(int16_t)))) return;
++        for (int k = 0; k < 1024; k++) sinr[k] = (int16_t)lrint(16384.0 * sin(2 * M_PI * k / 1024));
++        sinr_ready = true;
++    }
++    int64_t off_hz = (r->freq_khz - lo_khz) * 1000;
++    if (llabs(off_hz) + llabs((int64_t)r->chirp_khz) * 500 > (int64_t)rx_half_khz * 1000) return;
++    int64_t sample_ps = 1000000000000LL / fs;
++    int64_t t1 = t0_ps + (int64_t)n * sample_ps;
++    int64_t pri = (int64_t)r->pri_ns * 1000, wid = (int64_t)r->width_ns * 1000;
++    int64_t m = (int64_t)r->width_ns * fs / 1000000000;
++    if (m < 1) m = 1;
++    int64_t inc0 = ((off_hz - (int64_t)r->chirp_khz * 500) << 32) / fs;
++    int64_t dinc = (((int64_t)r->chirp_khz * 1000) << 32) / fs / m;
++    for (int64_t k = (t0_ps - wid) / pri; k * pri < t1; k++) {
++        int64_t tk = k * pri;
++        if (tk + wid <= t0_ps) continue;
++        double tms = tk / 1e9;
++        double d = fmod(tms, r->rot_ms) - r->rot_ms / 2.0;
++        double g = exp(-2.7726 * (d / r->beam_ms) * (d / r->beam_ms));
++        int amp = r->amp_side + (int)(r->amp_main * g);
++        int64_t j0 = (tk - t0_ps + sample_ps - 1) / sample_ps, j1 = (tk + wid - t0_ps) / sample_ps;
++        uint32_t ph = (uint32_t)(k * 2654435761u);
++        int64_t inc = inc0 + dinc * (j0 - (tk - t0_ps) / sample_ps);
++        for (int64_t j = j0; j < j1; j++) {
++            ph += (uint32_t)inc;
++            inc += dinc;
++            if (j < 0 || j >= (int64_t)n) continue;
++            int c = sinr[((ph >> 22) + 256) & 1023], s = sinr[ph >> 22];
++            int i = sext10(w[j]) + (c * amp >> 14), qq = -sext10(w[j] >> 10) + (s * amp >> 14);
++            i = i > 511 ? 511 : i < -512 ? -512 : i;
++            qq = qq > 511 ? 511 : qq < -512 ? -512 : qq;
++            w[j] = ((uint32_t)i & 0x3ffu) | (((uint32_t)-qq & 0x3ffu) << 10);
++        }
++    }
++}
+diff --git a/main/cyd/rdr_dsp.h b/main/cyd/rdr_dsp.h
+new file mode 100644
+index 0000000..4fe3506
+--- /dev/null
++++ b/main/cyd/rdr_dsp.h
+@@ -0,0 +1,124 @@
++#pragma once
++/* Pulsed-radar detection from ESP-SDR snapshots (5 GHz weather and DFS radars).
++ *
++ * Portable C (no ESP-IDF), so lab/rdr_host.c replays it on a PC.
++ *
++ * A radar sends short pulses (about 0.5-100 us) of a single carrier, often
++ * with a frequency sweep (chirp) inside, every 0.2-5 ms, from an antenna that
++ * rotates. They carry no data, but their shape and rhythm identify the radar:
++ *
++ * - rdr_find_pulses() finds pulses in one snapshot: runs of power at least
++ *   9 dB over the noise, fully inside the snapshot, with a constant envelope
++ *   and a steady or linearly swept frequency (Wi-Fi/LTE bursts are noise-like
++ *   in both and are rejected). It measures width, carrier offset and chirp.
++ * - rdr_track_feed() sorts pulses into radars by frequency and keeps their
++ *   arrival times (capture time + position) and a level history.
++ * - rdr_track_estimate() derives the pulse repetition interval (PRI) from the
++ *   arrival-time differences, and the antenna rotation period from the
++ *   regular level peaks when the main beam sweeps past. */
++#include <stdbool.h>
++#include <stdint.h>
++
++#define RDR_MAX_PULSES 32
++#define RDR_MAX_RADARS 8
++#define RDR_TIMES      128  /* arrival times kept per radar */
++#define RDR_HIST       320  /* level history bins */
++#define RDR_HIST_MS    200  /* per bin: 64 s in all */
++#define RDR_SHAPE      64   /* points of the pulse shape */
++#define RDR_WINDOWS    256  /* snapshots kept per radar for the PRI */
++
++typedef struct {
++    int32_t start_q8;  /* half-power rising edge, samples * 256 */
++    int32_t width_ns;  /* at half power */
++    uint32_t peak;     /* peak |z|^2, 10-bit counts */
++    int32_t freq_hz;   /* carrier minus LO, mean over the pulse */
++    int32_t chirp_hz;  /* frequency change from start to end of the pulse */
++    int32_t spread_hz; /* rms deviation from a straight-line frequency fit */
++    int env_x100;      /* E p^2 / (E p)^2 over the pulse: 100 = constant envelope */
++    bool clipped;      /* the ADC limited: level is a lower bound */
++} rdr_pulse_t;
++
++typedef struct {
++    int mean_i, mean_q; /* DC removed before measuring */
++    uint32_t noise; /* noise power per sample, 10-bit counts */
++    int n;          /* accepted pulses */
++    int rejected;   /* bursts that were not radar-like (Wi-Fi etc.) */
++    rdr_pulse_t p[RDR_MAX_PULSES];
++} rdr_snap_t;
++
++void rdr_find_pulses(const uint32_t *w, unsigned n, unsigned fs_hz, rdr_snap_t *s);
++
++/* ---------- tracker ---------- */
++
++typedef struct {
++    bool used;
++    int64_t freq_khz; /* absolute, smoothed */
++    uint32_t pulses;
++    uint32_t strong; /* pulses within 6 dB of the strongest */
++    uint32_t steady; /* strong pulses within 25-33 % of the usual width: a radar repeats its pulse */
++    int32_t width_ns, chirp_khz;
++    uint32_t peak, last_peak, noise;
++    bool clipped;
++    int64_t first_ps, last_ps;
++    /* arrival times, and the snapshots that could have seen this radar */
++    int64_t t_ps[RDR_TIMES];
++    int nt, ti;
++    /* snapshots around the pulses (within 40 ms of one that had a pulse) */
++    int64_t win_ps[RDR_WINDOWS];
++    int32_t win_len_ns[RDR_WINDOWS];
++    bool win_pulse[RDR_WINDOWS];
++    int nw, wi;
++    int64_t pend_ps[4]; /* the last snapshots before a pulse arrives */
++    int32_t pend_len[4];
++    int npend;
++    int64_t keep_until_ps;
++    bool seen; /* in the snapshot being fed */
++    bool shown; /* for the user interface: passed its checks once */
++    uint32_t pri_ns;   /* 0 = unknown */
++    uint32_t est_pulses; /* pulses at the last estimate */
++    int pri_support;   /* pairs that agree with it */
++    uint32_t rot_ms;   /* 0 = unknown */
++    int rot_hits;
++    /* level history: dB above noise * 2 per RDR_HIST_MS bin, ring by bin number */
++    uint8_t hist[RDR_HIST];
++    int64_t hist_last; /* bin number of the newest bin */
++    /* last strong pulse: power (0..1000 of peak) and frequency against the pulse's mean
++     * (kHz, INT16_MIN = too weak to measure) */
++    int16_t shape_p[RDR_SHAPE], shape_khz[RDR_SHAPE];
++    int32_t shape_ns; /* time per shape point */
++    uint32_t shape_peak;
++    int64_t shape_ps;
++} rdr_radar_t;
++
++typedef struct {
++    rdr_radar_t r[RDR_MAX_RADARS];
++    int match_khz; /* pulses within this of a radar's frequency belong to it */
++} rdr_track_t;
++
++void rdr_track_init(rdr_track_t *t);
++/* Add the pulses of one snapshot taken with the LO at lo_khz, sample 0 at
++ * t0_ps; only pulses within +-accept_khz of the LO are used. Returns the
++ * index of a radar seen for the first time, or -1. */
++int rdr_track_feed(rdr_track_t *t, const rdr_snap_t *s, const uint32_t *w, unsigned n, unsigned fs_hz, int64_t lo_khz,
++                   int32_t accept_khz, int64_t t0_ps);
++/* PRI and rotation from the data so far. */
++void rdr_track_estimate(rdr_radar_t *r);
++/* 40*log10(p), quarter dB (approximate, integer only) */
++int rdr_db4(uint64_t p);
++
++/* ---------- simulated radar ---------- */
++
++typedef struct {
++    int64_t freq_khz;
++    int32_t width_ns;
++    int32_t pri_ns;
++    int32_t chirp_khz; /* total sweep across the pulse, 0 = plain pulse */
++    int32_t rot_ms;    /* antenna rotation period */
++    int32_t beam_ms;   /* main beam -3 dB dwell */
++    int amp_main;      /* counts at the beam peak */
++    int amp_side;      /* counts from the sidelobes, always */
++} rdr_sim_t;
++
++/* Add the radar's pulses to n raw words captured at lo_khz from t0_ps. */
++void rdr_sim_add(const rdr_sim_t *r, uint32_t *w, unsigned n, unsigned fs_hz, int64_t lo_khz, int32_t rx_half_khz,
++                 int64_t t0_ps);
 diff --git a/main/cyd/sdr_rx.h b/main/cyd/sdr_rx.h
 new file mode 100644
 index 0000000..0c27fa5
@@ -4698,6 +6484,15 @@ index 7d380c3..1ae4f84 100644
  
  #define BURST_MAX_RATE (CONFIG_IDF_TARGET_ESP32C6 ? 6 : 5)
  #include "burst_commands.h"
+diff --git a/partitions.csv b/partitions.csv
+index 599c408..c0b8422 100644
+--- a/partitions.csv
++++ b/partitions.csv
+@@ -2,3 +2,4 @@
+ nvs,      data, nvs,     0x9000,  0x6000,
+ phy_init, data, phy,     0xf000,  0x1000,
+ factory,  app,  factory, 0x10000, 4M,
++log,      data, 0x40,    0x410000, 2M,
 diff --git a/sdkconfig.defaults.cyd b/sdkconfig.defaults.cyd
 new file mode 100644
 index 0000000..7b1c81c

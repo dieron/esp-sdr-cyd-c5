@@ -18,6 +18,10 @@
 
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
+#include "esp_rom_crc.h"
+#include "hal/usb_serial_jtag_ll.h"
+#include <dirent.h>
+#include <sys/stat.h>
 #include "dsps_fft2r.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -36,7 +40,7 @@
 
 static const char *TAG = "cyd";
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.3.0"
 
 /* ---------- layout (landscape 320x240) ---------- */
 #define W        LCD_WIDTH
@@ -148,7 +152,7 @@ static const char *group_names[] = {"2.4 GHZ", "5 GHZ", "CELL+MORE", "TOOLS"};
 #define GROUPS 4
 #define GROUP_TOOLS 3
 
-static const plugin_t *const plugins[] = {&plugin_fpv};
+static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar};
 #define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 
 static const unsigned range_choices[] = {40, 65, 90};
@@ -1501,6 +1505,7 @@ static void open_menu_popup(void) {
 }
 
 static void take_screenshot(void);
+static void take_screenshot_to(bool sd);
 static void touch_calibrate(void);
 
 static void marker_to_peak(void) {
@@ -1812,7 +1817,7 @@ static void shot_row(int y, uint16_t *row) {
 /* Saved to the SD card as /screenshots/esp-sdr_NNN.png and, when a PC is
  * listening on USB, also sent to tools/cyd_screenshot.py as one hex line per
  * row of big-endian RGB565. */
-static void take_screenshot(void) {
+static void take_screenshot_to(bool sd) {
     static uint16_t row[W];
     static char hex[W * 4 + 1];
     static const char digits[] = "0123456789abcdef";
@@ -1827,7 +1832,7 @@ static void take_screenshot(void) {
     build_wf_lut();
     lcd_wait_idle();
     char name[32];
-    bool saved = sd_save_screenshot(W, H, shot_row, name, sizeof(name));
+    bool saved = sd && sd_save_screenshot(W, H, shot_row, name, sizeof(name));
     if (usb_serial_jtag_is_connected()) {
         printf("\nCYD-SHOT BEGIN %d %d\n", W, H);
         for (int y = 0; y < H; y++) {
@@ -1852,6 +1857,266 @@ static void take_screenshot(void) {
         show_message(usb_serial_jtag_is_connected() ? "SENT TO USB" : "NO SD CARD");
     }
     redraw_all = true;
+}
+
+static void take_screenshot(void) {
+    take_screenshot_to(true);
+}
+
+/* ---------- USB commands ----------
+ *
+ * The native USB port carries the log; the PC can also send commands, one per
+ * line (tools/cyd_usb.py). Replies are lines starting with "CYD-".
+ *
+ *   shot         screenshot to the PC (CYD-SHOT lines, as the BOOT key sends)
+ *   shotsd       the same, and also save it on the SD card
+ *   ls [dir]     list a directory of the SD card
+ *   get <path>   send a file from the SD card (hex lines, CRC-32 at the end)
+ *   tap <x> <y>  tap the screen there
+ *   info         version, plugin, frequency
+ *
+ * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
+ * card cannot appear as a USB drive; this is the way to get files off it. The
+ * port is polled from the main loop without a driver: its 64-byte receive
+ * FIFO holds a command until the next pass. */
+
+
+/* ---------- evidence log in flash ----------
+ *
+ * Partition "log" (2 MB after the app). Records are text lines "file|line\n",
+ * appended; the end is the first erased (0xff) byte. Each 4 KB sector is
+ * erased just before the first write into it, so "logclear" only has to erase
+ * the first one. Writes wait for the display bus to go idle (the flash cache
+ * is off while writing). */
+
+#include "esp_partition.h"
+
+static const esp_partition_t *log_part;
+static uint32_t log_end; /* next free byte */
+#define LOG_BUF 4096
+static char *log_buf; /* PSRAM: internal static RAM is full */
+static size_t log_fill;
+static int64_t log_flush_ms;
+static bool log_full;
+
+static void log_init(void) {
+    log_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "log");
+    log_buf = heap_caps_malloc(LOG_BUF, MALLOC_CAP_SPIRAM);
+    if (!log_buf) log_part = NULL;
+    if (!log_part) {
+        ESP_LOGW(TAG, "no log partition");
+        return;
+    }
+    /* first sector that starts erased, then the end inside the one before */
+    uint32_t sec = 0, nsec = log_part->size / 4096;
+    uint8_t b;
+    for (; sec < nsec; sec++) {
+        esp_partition_read(log_part, sec * 4096, &b, 1);
+        if (b == 0xff) break;
+    }
+    log_end = sec * 4096;
+    if (sec > 0) {
+        uint8_t buf[256];
+        uint32_t base = (sec - 1) * 4096;
+        log_end = base;
+        for (uint32_t off = 0; off < 4096; off += sizeof(buf)) {
+            esp_partition_read(log_part, base + off, buf, sizeof(buf));
+            uint32_t k = 0;
+            while (k < sizeof(buf) && buf[k] != 0xff) k++;
+            log_end = base + off + k;
+            if (k < sizeof(buf)) break;
+        }
+    }
+    log_full = log_end >= log_part->size;
+    ESP_LOGI(TAG, "log: %u of %u bytes used", (unsigned)log_end, (unsigned)log_part->size);
+}
+
+static void log_flush(void) {
+    log_flush_ms = now_ms();
+    if (!log_part || !log_fill) return;
+    lcd_wait_idle();
+    size_t done = 0;
+    while (done < log_fill && !log_full) {
+        if (log_end % 4096 == 0 && esp_partition_erase_range(log_part, log_end, 4096) != ESP_OK) break;
+        size_t room = 4096 - log_end % 4096, n = log_fill - done < room ? log_fill - done : room;
+        if (log_end + n > log_part->size) n = log_part->size - log_end;
+        if (esp_partition_write(log_part, log_end, log_buf + done, n) != ESP_OK) break;
+        log_end += n;
+        done += n;
+        log_full = log_end >= log_part->size;
+    }
+    log_fill = 0;
+}
+
+bool ui_log_append(const char *file, const char *line) {
+    if (!log_part || log_full) return false;
+    size_t need = strlen(file) + strlen(line) + 2;
+    if (need > LOG_BUF) return false;
+    if (log_fill + need > LOG_BUF) log_flush();
+    log_fill += (size_t)snprintf(log_buf + log_fill, LOG_BUF - log_fill, "%s|%s\n", file, line);
+    return true;
+}
+
+static void log_poll(void) {
+    if (log_fill && now_ms() - log_flush_ms > 5000) log_flush();
+}
+
+static void usb_reply_log(void) {
+    log_flush();
+    if (!log_part) {
+        printf("CYD-ERR no log partition\n");
+        return;
+    }
+    printf("CYD-LOG BEGIN %u\n", (unsigned)log_end);
+    static char *buf;
+    if (!buf) buf = heap_caps_malloc(512 + 3072, MALLOC_CAP_SPIRAM);
+    if (!buf) {
+        printf("CYD-ERR no memory\n");
+        return;
+    }
+    char *line = buf + 512;
+    size_t ll = 0;
+    for (uint32_t off = 0; off < log_end; off += 512) {
+        uint32_t n = log_end - off < 512 ? log_end - off : 512;
+        esp_partition_read(log_part, off, buf, n);
+        for (uint32_t i = 0; i < n; i++) {
+            if (buf[i] == '\n' || ll == 3071) {
+                line[ll] = 0;
+                printf("CYD-LOG %s\n", line);
+                ll = 0;
+            } else {
+                line[ll++] = buf[i];
+            }
+        }
+    }
+    printf("CYD-LOG END\n");
+    fflush(stdout);
+}
+
+static void usb_log_clear(void) {
+    log_fill = 0;
+    if (!log_part) return;
+    lcd_wait_idle();
+    /* every sector holding data: a later boot finds the end at the first erased sector */
+    uint32_t used = (log_end + 4095) / 4096 * 4096;
+    if (!used) used = 4096;
+    esp_partition_erase_range(log_part, 0, used);
+    log_end = 0;
+    log_full = false;
+    printf("CYD-OK log cleared\n");
+}
+
+static void usb_reply_file(const char *path) {
+    char full[96];
+    snprintf(full, sizeof(full), "/sd/%s", path[0] == '/' ? path + 1 : path);
+    lcd_wait_idle();
+    if (!sd_card_ready()) {
+        printf("CYD-ERR no sd card\n");
+        return;
+    }
+    FILE *f = fopen(full, "rb");
+    if (!f) {
+        printf("CYD-ERR cannot open %s\n", full);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    printf("CYD-FILE BEGIN %ld %s\n", size, path);
+    static uint8_t buf[256];
+    static char hex[sizeof(buf) * 2 + 1];
+    static const char digits[] = "0123456789abcdef";
+    uint32_t crc = 0;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        crc = esp_rom_crc32_le(crc, buf, n);
+        for (size_t i = 0; i < n; i++) {
+            hex[2 * i] = digits[buf[i] >> 4];
+            hex[2 * i + 1] = digits[buf[i] & 15];
+        }
+        hex[2 * n] = 0;
+        printf("CYD-FILE %s\n", hex);
+    }
+    fclose(f);
+    printf("CYD-FILE END %08lx\n", (unsigned long)crc);
+    fflush(stdout);
+}
+
+static void usb_reply_ls(const char *dir) {
+    char full[96];
+    snprintf(full, sizeof(full), "/sd/%s", dir[0] == '/' ? dir + 1 : dir);
+    lcd_wait_idle();
+    if (!sd_card_ready()) {
+        printf("CYD-ERR no sd card\n");
+        return;
+    }
+    DIR *d = opendir(full);
+    if (!d) {
+        printf("CYD-ERR cannot list %s\n", full);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        char p[400];
+        struct stat sb;
+        snprintf(p, sizeof(p), "%s/%s", full, e->d_name);
+        bool isdir = e->d_type == DT_DIR;
+        long size = (!isdir && stat(p, &sb) == 0) ? (long)sb.st_size : 0;
+        printf("CYD-LS %ld %s%s\n", size, e->d_name, isdir ? "/" : "");
+    }
+    closedir(d);
+    printf("CYD-LS END\n");
+    fflush(stdout);
+}
+
+static void usb_command(char *line) {
+    char *cmd = strtok(line, " \t\r");
+    if (!cmd) return;
+    char *a1 = strtok(NULL, " \t\r"), *a2 = strtok(NULL, " \t\r");
+    if (!strcmp(cmd, "shot") || !strcmp(cmd, "shotsd")) {
+        take_screenshot_to(!strcmp(cmd, "shotsd"));
+    } else if (!strcmp(cmd, "ls")) {
+        usb_reply_ls(a1 ? a1 : "");
+    } else if (!strcmp(cmd, "get") && a1) {
+        usb_reply_file(a1);
+    } else if (!strcmp(cmd, "tap") && a1 && a2) {
+        int x = atoi(a1), y = atoi(a2);
+        int id = hit_test(x, y);
+        printf("CYD-OK tap %d %d hit %d\n", x, y, id);
+        on_tap(id, x, y);
+    } else if (!strcmp(cmd, "log")) {
+        usb_reply_log();
+    } else if (!strcmp(cmd, "logclear")) {
+        usb_log_clear();
+    } else if (!strcmp(cmd, "info")) {
+        printf("CYD-INFO version %s plugin %s tuned %u target %u paused %d\n", FW_VERSION,
+               app->plugin ? app->plugin->name : "-", app->tuned_mhz, app->target_mhz, app->paused);
+    } else {
+        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info\n");
+    }
+    fflush(stdout);
+}
+
+static void usb_poll(void) {
+    static char line[96];
+    static int len;
+    uint8_t buf[64];
+    while (usb_serial_jtag_ll_rxfifo_data_available()) {
+        int n = usb_serial_jtag_ll_read_rxfifo(buf, sizeof(buf));
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) {
+            char c = (char)buf[i];
+            if (c == '\n' || c == '\r') {
+                if (len) {
+                    line[len] = 0;
+                    len = 0;
+                    usb_command(line);
+                }
+            } else if (len < (int)sizeof(line) - 1) {
+                line[len++] = c;
+            }
+        }
+    }
 }
 
 /* ---------- touch calibration ---------- */
@@ -2041,6 +2306,7 @@ void cyd_app_run(void) {
         abort();
     }
     build_palette();
+    log_init();
     settings_t *c = &app->cfg;
     bool have_cfg = c->magic == CFG_MAGIC;
     app->band_freq[0] = have_cfg && c->freq[0] ? c->freq[0] : bands[0].def_mhz;
@@ -2079,6 +2345,8 @@ void cyd_app_run(void) {
         bool touched = touch_read(&tx, &ty);
         gesture_update(touched, tx, ty);
         boot_key_poll();
+        usb_poll();
+        log_poll();
         if (app->plugin)
             plugin_pass();
         else

@@ -62,6 +62,11 @@ void ui_exit_plugin(void);
 uint16_t ui_heat(int i);
 uint16_t ui_rgb(uint8_t r, uint8_t g, uint8_t b);
 int64_t ui_now_ms(void);
+/* Evidence log in a 2 MB flash partition: survives power loss, read back over
+ * USB ("log" command, tools/cyd_usb.py COM12 log). One line per call, filed
+ * under `file` (e.g. "radar_pulses.csv"). Lines are buffered and written every
+ * few seconds; returns false when the log is full. */
+bool ui_log_append(const char *file, const char *line);
 
 /* Welch power spectrum of a snapshot (Hann, 1024-point FFTs, DC notched),
  * natural FFT order; returns the number of FFTs summed. */
@@ -72,3 +77,4 @@ int cyd_db4(uint64_t p);
 #define CYD_DB_OFFSET_Q4 337
 
 extern const plugin_t plugin_fpv;
+extern const plugin_t plugin_radar;

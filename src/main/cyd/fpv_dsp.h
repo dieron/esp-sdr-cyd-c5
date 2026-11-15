@@ -52,6 +52,9 @@ void fpv_demod(const uint32_t *w, unsigned n, unsigned fs_hz, int16_t *d, fpv_an
  * breaks the tie when both polarities look like video. */
 bool fpv_sync(int16_t *d, fpv_analysis_t *a, int pol_hint);
 
+/* atan2(y, x) in integer arithmetic, pi = 32768 (shared with rdr_dsp.c) */
+int fpv_atan2(int32_t y, int32_t x);
+
 /* Instantaneous frequency in Hz from demod units. */
 static inline int32_t fpv_units_to_hz(int32_t u, unsigned fs_hz) {
     return (int32_t)(((int64_t)u * (int64_t)fs_hz) >> 16);

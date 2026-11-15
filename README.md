@@ -104,6 +104,62 @@ on.
 
 How it works and how it was tested: [docs/fpv-video.md](docs/fpv-video.md).
 
+| SCAN | WATCH | SCOPE |
+| --- | --- | --- |
+| ![FPV scan with SIM](docs/images/fpv-scan.png) | ![FPV picture](docs/images/fpv-watch.png) | ![FPV scope](docs/images/fpv-scope.png) |
+
+(All three with SIM on: the simulated transmitter, not a real one.)
+
+### RADAR: 5 GHz weather and DFS radars
+
+Radars share 5250–5725 MHz with Wi-Fi; an access point must leave a channel
+when it hears one (DFS), and Wi-Fi chips never tell you why. Radars send no
+data, but their pulses identify them.
+
+**SCAN** steps across 5240–5810 MHz (19 × 30 MHz) and lists each radar it
+hears: frequency, pulse width, chirp (a frequency sweep inside the pulse),
+pulse repetition interval when known, the Wi-Fi channel it lands on (DFS
+marked), level and when it was last heard. The strip on top shows the Wi-Fi
+channels (DFS ones in red) and where pulses were seen. An entry stays grey
+with **?** until its pulse interval is measured.
+
+Tap an entry for **DETAIL**: it stays on that radar and adds the pulse
+repetition interval (PRI) and rate (PRF), the antenna rotation period, the
+pulse shape (power, and frequency for chirps), and 64 s of level history in
+which each pass of the main beam shows as a spike.
+
+**LOG** lists the events (a radar appearing, or back after a minute). Events,
+10-second summaries and the raw samples of strong pulses also go to the
+evidence log in flash (and to the SD card when it mounts), to check later
+whether something really was a radar: `python tools/cyd_usb.py COM12 log`.
+
+A distant radar is only heard while its main beam sweeps past (the board
+listens a few percent of the time), so give SCAN a few minutes. **SIM** adds
+two simulated radars to the real captures: a TDWR-like 1.1 µs pulse on
+5615.3 MHz (PRI 938 µs, 12 s rotation) and a 30 µs, 2 MHz chirp on 5530.6 MHz.
+
+| SCAN | DETAIL |
+| --- | --- |
+| ![Radar scan with SIM](docs/images/radar-scan.png) | ![Radar detail with SIM](docs/images/radar-detail.png) |
+
+How it works and how it was tested: [docs/radar.md](docs/radar.md).
+
+## USB: screenshots, files, log, remote taps
+
+The C5 has only the USB serial/JTAG port, so the SD card can't appear as a
+drive. Instead, `tools/cyd_usb.py` (pyserial) talks to the running firmware
+on the native USB port:
+
+```
+python tools/cyd_usb.py COM12 shot [file.png]       screenshot now
+python tools/cyd_usb.py COM12 log [dir]             copy the evidence log (flash)
+python tools/cyd_usb.py COM12 logclear              empty it
+python tools/cyd_usb.py COM12 ls [dir]              list the SD card
+python tools/cyd_usb.py COM12 getdir screenshots    copy SD files
+python tools/cyd_usb.py COM12 tap 160 120           tap the screen
+python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT screenshots
+```
+
 ## Frequency coverage
 
 The radio accepts any 100–6000 MHz, but its PLL only locks in parts of that
@@ -169,9 +225,16 @@ panel.
 Serial log (optional): native USB port. Every 5 s it logs frequency, span,
 gain, fps, capture, DSP and draw times, noise floor and peak.
 
-Screenshots go to the SD card as `/screenshots/esp-sdr_NNN.png`. With a PC on
-the native USB port, `python tools/cyd_screenshot.py COM12` saves them as PNG
-files too.
+Screenshots (BOOT held 1 s) go to the SD card as
+`/screenshots/esp-sdr_NNN.png` and, with a PC on the native USB port, to
+`tools/cyd_usb.py` (see above). The card must be FAT32: ESP-IDF's FAT driver
+can't read exFAT, which larger cards come formatted with.
+
+**Updating from 0.2 or older:** 0.3.0 adds a flash partition for the evidence
+log, so flash the complete `esp-sdr-cyd-c5.bin` at 0x0 (this also resets the
+settings and touch calibration), or write
+`build-cyd/partition_table/partition-table.bin` at 0x8000 together with the
+app at 0x10000 to keep them.
 
 ## Build
 
@@ -195,9 +258,11 @@ idf.py -B build-cyd -DIDF_TARGET=esp32c5 -DSDKCONFIG=build-cyd/sdkconfig \
   -DESP_SDR_CYD=ON build
 ```
 
-The video detector (`fpv_dsp.c`) is plain C and has host tests:
-`sh lab/run_fpv_tests.sh <path to main/cyd>` in WSL or Linux (gcc), and
-`lab/fpv_synth.py` makes independent test signals (numpy, scipy, Pillow).
+The video and radar detectors (`fpv_dsp.c`, `rdr_dsp.c`) are plain C with
+host tests: `sh lab/run_fpv_tests.sh <path to main/cyd>` and
+`sh lab/run_rdr_tests.sh <path to main/cyd>` in WSL or Linux (gcc);
+`lab/fpv_synth.py` makes independent video test signals (numpy, scipy,
+Pillow).
 
 `patches/esp-sdr-cyd-c5.patch` is the source of truth; `src/` is a read-only
 copy of the new files for browsing. How the pieces fit together is in
@@ -219,6 +284,13 @@ copy of the new files for browsing. How the pieces fit together is in
   are not mislabelled. Detection of a **real** analog transmitter has not
   been tried yet (none was at hand): it is proven only on simulated PAL/NTSC
   video, on the PC and on the board.
+* **RADAR** (2026-11-14): with SIM on, both simulated radars are listed
+  within about 75 s; DETAIL measures 1.05 µs, PRI 938.0 µs and a 12.0 s
+  rotation on the board. One outdoor run found no radar: every candidate was
+  Wi-Fi (channels 48 and 156), which tightened the pulse checks. A real radar
+  has not been seen yet.
+* The SD card on the development unit doesn't mount (probably exFAT); the
+  evidence log in flash and USB screenshots work without it.
 * The band sweep and the 80 MHz display clock still need a check on
   hardware.
 * This build only receives. Transmitting in most of these bands needs a

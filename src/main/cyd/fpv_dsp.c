@@ -4,6 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Big work buffers come from the heap (PSRAM on the C5, whose internal static
+ * RAM must end below the RF dump bank). */
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#define DSP_ALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM)
+#else
+#include <stdlib.h>
+#define DSP_ALLOC(n) malloc(n)
+#endif
+
 /* atan(k/256) for k = 0..256, pi = 32768 */
 static const int16_t atan_tbl[257] = {
     0,    41,   81,   122,  163,  204,  244,  285,  326,  367,  407,  448,  489,  529,  570,  610,  651,  692,  732,
@@ -48,6 +58,10 @@ static inline int iatan2(int32_t y, int32_t x) {
     return y < 0 ? -a : a;
 }
 
+int fpv_atan2(int32_t y, int32_t x) {
+    return iatan2(y, x);
+}
+
 static inline int16_t sat16(int v) {
     return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
 }
@@ -77,7 +91,8 @@ void fpv_demod(const uint32_t *w, unsigned n, unsigned fs_hz, int16_t *d, fpv_an
     }
     int mi = si / (int)n, mq = sq / (int)n;
     /* 1 us blocks (at most 1024 of them) for the duty cycle */
-    static uint32_t blocks[1024];
+    static uint32_t *blocks;
+    if (!blocks && !(blocks = DSP_ALLOC(1024 * sizeof(uint32_t)))) return;
     unsigned blk = fs_hz / 1000000;
     if (blk < 4) blk = 4;
     while (n / blk > 1024) blk++;
@@ -419,11 +434,12 @@ void fpv_pic_feed(fpv_pic_t *p, const int16_t *d, const fpv_analysis_t *a, int64
 
 /* ---------- simulated transmitter ---------- */
 
-static int16_t sin_tbl[1024];
+static int16_t *sin_tbl;
 static bool sin_ready;
 
 #include <math.h>
 static void sin_init(void) {
+    if (!sin_tbl && !(sin_tbl = DSP_ALLOC(1024 * sizeof(int16_t)))) return;
     for (int k = 0; k < 1024; k++) sin_tbl[k] = (int16_t)lrint(16384.0 * sin(2 * M_PI * k / 1024));
     sin_ready = true;
 }
@@ -452,6 +468,7 @@ static int gauss(uint32_t *s) {
 
 void fpv_sim_capture(fpv_sim_t *s, uint32_t *w, unsigned n, unsigned fs_hz, int64_t t0_ps) {
     if (!sin_ready) sin_init();
+    if (!sin_ready) return;
     const std_t *st = &stds[s->standard == FPV_STD_NTSC ? FPV_STD_NTSC : FPV_STD_PAL];
     bool pal = st->frame_lines == 625;
     /* time in units of 1/8 ns */

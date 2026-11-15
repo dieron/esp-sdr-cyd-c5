@@ -129,8 +129,21 @@ its filter and starts a fresh view.
 
 To add one: write `plug_<name>.c` with a `const plugin_t`, declare it in
 `cyd_plugin.h`, add it to `plugins[]` in `cyd_app.c` and to the sources in
-`main/CMakeLists.txt`. The FPV plugin is described in
-[fpv-video.md](fpv-video.md).
+`main/CMakeLists.txt`. The plugins are described in
+[fpv-video.md](fpv-video.md) and [radar.md](radar.md).
+
+## USB commands and the evidence log
+
+The main loop polls the USB serial/JTAG receive FIFO directly (no driver: the
+console keeps its own output path). A line from the PC is a command: `shot`,
+`shotsd`, `ls`, `get`, `tap x y`, `log`, `logclear`, `info`; replies are
+`CYD-` lines (hex for binary data, CRC-32 for files). `tools/cyd_usb.py` is
+the PC side.
+
+`ui_log_append(file, line)` buffers lines (4 KB in PSRAM) and appends them to
+the `log` partition (2 MB at 0x410000) every 5 s, erasing each 4 KB sector
+just before its first write; at boot the end is found as the first erased
+sector. `logclear` erases the used sectors.
 
 ## Memory
 

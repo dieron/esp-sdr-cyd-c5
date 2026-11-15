@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0 (2026-11-14)
+
+* **RADAR plugin:** finds pulsed radars in 5240–5810 MHz (weather radars, the
+  radars Wi-Fi DFS channels give way to). SCAN lists each one with frequency,
+  pulse width, chirp, Wi-Fi channel and level. DETAIL adds the pulse
+  repetition interval, the antenna rotation period, the pulse shape and a
+  64 s level history. LOG keeps the events, and SIM adds two simulated
+  radars. Wi-Fi is told apart by envelope and frequency steadiness (judged
+  against the signal-to-noise ratio), by pulse width (0.75 µs and more) and
+  by repeated pulse shape.
+* **USB commands** (`tools/cyd_usb.py`): screenshot, list and copy SD files,
+  tap the screen, read the evidence log, firmware info. `cyd_usb.py` replaces
+  `cyd_screenshot.py` (its `monitor` mode saves BOOT screenshots too).
+* **Evidence log:** a 2 MB flash partition that plugins append to and that
+  survives power loss; read over USB. **Flash the complete image** (new
+  partition table).
+* SD card: append lines to files (`sd_append_line`). The card must be FAT32.
+* FPV VIDEO: the watch screen's demodulated samples moved to the RF dump
+  bank's free half (faster). Its simulator now adds to the real capture in
+  place.
+* More internal RAM free (large DSP tables and buffers moved to PSRAM).
+* README screenshots of FPV VIDEO and RADAR (taken over USB, SIM on).
+
 ## 0.2.0 (2026-11-14)
 
 * **Plugins:** LIST has a TOOLS tab of specialised screens that take over
