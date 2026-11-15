@@ -77,10 +77,13 @@ sidelobes all the time; a distant one only while its main beam sweeps past
 
 For deciding afterwards what was heard, RADAR writes to the flash log (and the
 SD card when it mounts): `radar_events.csv` (new radar, or back after a
-minute), `radar_summary.csv` (every 10 s, each candidate with 3+ pulses,
+minute; the last columns are UTC, latitude, longitude and accuracy from the
+phone link, empty without a recent position), `radar_summary.csv` (every 10 s, each candidate with 3+ pulses,
 listed or not) and `radar_pulses.csv` (the raw samples around a strong pulse,
 at most one every 3 s: 384 words of hex). `tools/cyd_usb.py COM12 log` copies
-them to the PC.
+them to the PC. A radar becomes a hit for the phone app once its pulse
+interval is measured (entries still marked "?" don't), and again when it is
+back after a minute.
 
 ## Tests
 

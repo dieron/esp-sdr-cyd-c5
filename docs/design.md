@@ -154,3 +154,36 @@ picture (about 45 KB). In internal RAM: the two DMA strips (2 × 10 KB) and the
 FFT buffers. `sdr_scratch()` gives 64 KB of scratch in the lower half of the
 reserved RF dump bank (0x40820000), valid between captures only; the FPV
 plugin keeps its demodulated samples there.
+
+## Bluetooth next to the receiver (0.4.0)
+
+ESP-SDR's `prepare_rx()` puts the PHY in a forced receive test mode once per
+tune (`phy_pbus_workmode`, transmitter forced off, forced gain) and leaves it
+there. With the NimBLE controller running as well, the board's advertising
+was heard only in gaps (12 reports in 15 s), and connection attempts mostly
+failed to establish. A link did sometimes come up with the SDR capturing (no
+capture errors, floor unchanged), but whether the receiver's channel and mode
+survive Bluetooth's radio use was not checked, so the design avoids it:
+
+* **Link windows.** The main loop stops capturing, calls `sdr_release()`
+  (`phy_pbus_clear_reg()`, unforced gain, `rx_ready = false`), and lets
+  Bluetooth advertise. The board disconnects at the end of the window; the next
+  capture runs `prepare_rx()` again (retune and gain, 31 ms at 5 GHz).
+* Outside windows the board neither advertises nor accepts a connection: a
+  connection that completes late is terminated at once.
+* Advertising is retried every 100 ms within a window (it fails with 519
+  while the controller winds down an earlier half-made connection), and so
+  is a hit indication that fails to start.
+* During a window Wi-Fi promiscuous mode is off too; ESP-SDR turns it on for
+  its receiver, and it otherwise keeps winning the radio from Bluetooth.
+* The controller takes its message buffers (mbufs) from the internal heap as
+  it needs them. With 8 KB of internal heap free they sometimes failed: the
+  phone saw status 17 (insufficient resources) on writes and subscriptions,
+  or no answer to service discovery, in about a third of the windows.
+  `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512` (was 16384) sends library
+  allocations over 512 bytes to PSRAM and leaves about 25 KB internal heap;
+  after that 15 windows out of 15 worked.
+* Memory: NimBLE host allocations in PSRAM
+  (`CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL`), controller code in flash
+  (`CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY`), peripheral role only. Internal RAM
+  ends at 0x4081fe90, about 400 bytes under the RF dump bank.

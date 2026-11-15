@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0 (2026-11-15)
+
+* **Phone link:** the ESP-SDR Companion Android app (`android/`) gives the
+  board position and time over Bluetooth LE and receives its hits (FPV VIDEO
+  channel cells with video, FM or digital-looking signals; radars once their
+  pulse interval is measured),
+  keeping them in its own log and on a map, with CSV, GPX and KML export.
+  Protocol: `docs/ble-gps-protocol.md` (version 1, for the iOS app later).
+* The receiver and Bluetooth share the radio, so the board talks to the phone
+  in short link windows (about 1 s, every 15 s while a tool runs and 2 s
+  after a hit) with the SDR stopped (`sdr_release()` in the receiver).
+* The tool status bar shows the link: NO PHONE, PHONE NO FIX, GPS accuracy
+  and age.
+* Evidence log: `fpv_hits.csv`; RADAR events gain UTC time and position.
+* USB commands `gps`, `fixnow`, `hittest`, `linkwin`;
+  `tools/ble_fake_phone.py` plays the phone from a PC.
+* Library allocations over 512 bytes go to PSRAM (`SPIRAM_MALLOC_ALWAYSINTERNAL`
+  512, was 16384): internal heap free went from about 8 KB to 25 KB, which the
+  Bluetooth controller needs.
+* NimBLE peripheral, host memory in PSRAM, controller code in flash: internal
+  RAM still ends below the RF dump bank (0x4081fe90).
+
 ## 0.3.0 (2026-11-14)
 
 * **RADAR plugin:** finds pulsed radars in 5240–5810 MHz (weather radars, the

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ESP-SDR Companion</string>
+    <string name="channel_link">Board link</string>
+    <string name="channel_link_desc">Ongoing notification while the phone feeds positions to the ESP-SDR board.</string>
+    <string name="stop">Stop</string>
+</resources>

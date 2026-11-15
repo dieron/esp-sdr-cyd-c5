@@ -105,3 +105,15 @@ picture; continuous OFDM (envelope 200, duty 100 %), bursty Wi-Fi-like OFDM
 Not yet tested: a real transmitter. The open questions are the real
 transmitters' deviation and pre-emphasis, and how much the capture time
 really wobbles on the board (more than about 16 µs would misplace lines).
+
+## Hits for the phone and the log
+
+Each verified channel can make a **hit** (see the README's phone link
+section): a band-table cell classed video (PAL or NTSC line sync), FM or
+digital for the first time since FPV VIDEO started, a class change, back after
+60 s, or 6 dB stronger than when last sent (at most every 10 s). FM and
+digital-looking cells need 12 dB over the floor; near the floor they are
+mostly noise. Hits go to the phone (`docs/ble-gps-protocol.md`) and to
+`fpv_hits.csv` in the evidence log: uptime s, UTC, latitude, longitude,
+accuracy m, cell, MHz, class, dB over the floor, sync lock %, and `sim` when
+SIM was on.

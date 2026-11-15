@@ -31,6 +31,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 
+#include "cyd_ble.h"
 #include "cyd_display.h"
 #include "cyd_font.h"
 #include "cyd_plugin.h"
@@ -40,7 +41,6 @@
 
 static const char *TAG = "cyd";
 
-#define FW_VERSION "0.3.0"
 
 /* ---------- layout (landscape 320x240) ---------- */
 #define W        LCD_WIDTH
@@ -1132,6 +1132,12 @@ static void build_plugin_status(void) {
     } else if (app->capture_errors) {
         snprintf(b, sizeof(b), "ERR %u", app->capture_errors);
         text_add(W - 5 - text_width(b, 1), 15, 1, c_warn, b);
+    } else {
+        /* phone link: NO PHONE, PHONE NO FIX, GPS <accuracy> <age> */
+        gps_fix_t gf;
+        bool good = gps_get(&gf) && gf.valid && gf.age_ms < 30000;
+        ble_status_text(b, sizeof(b));
+        text_add(W - 5 - text_width(b, 1), 15, 1, good ? c_accent : c_dim, b);
     }
     int64_t t = now_ms();
     if (t - app->fps_shown_ms > 1000) {
@@ -2091,8 +2097,33 @@ static void usb_command(char *line) {
     } else if (!strcmp(cmd, "info")) {
         printf("CYD-INFO version %s plugin %s tuned %u target %u paused %d\n", FW_VERSION,
                app->plugin ? app->plugin->name : "-", app->tuned_mhz, app->target_mhz, app->paused);
+    } else if (!strcmp(cmd, "gps")) {
+        gps_fix_t f;
+        uint32_t nf, ns, nq, nc;
+        char st[24];
+        ble_stats(&nf, &ns, &nq, &nc);
+        ble_status_text(st, sizeof(st));
+        bool have = gps_get(&f);
+        printf("CYD-GPS %s conn %d have %d valid %d lat %ld lon %ld alt %d acc_dm %u age_ms %lu utc %lu mock %d"
+               " fixes %lu hits_sent %lu queued %lu connects %lu\n",
+               st, ble_connected(), have, have && f.valid, have ? (long)f.lat_e7 : 0L, have ? (long)f.lon_e7 : 0L,
+               have ? f.alt_m : 0, have ? f.hacc_dm : 0, have ? (unsigned long)f.age_ms : 0UL,
+               (unsigned long)gps_utc_now(), have && f.mock, (unsigned long)nf, (unsigned long)ns,
+               (unsigned long)nq, (unsigned long)nc);
+    } else if (!strcmp(cmd, "linkwin") && a1 && a2) {
+        ble_link_timing((uint32_t)atoi(a1), (uint32_t)atoi(a2));
+        printf("CYD-OK linkwin %s %s\n", a1, a2);
+    } else if (!strcmp(cmd, "fixnow")) {
+        ble_request_fix();
+        printf("CYD-OK fixnow\n");
+    } else if (!strcmp(cmd, "hittest")) {
+        ble_hit_t h = {.source = HIT_SRC_FPV, .cls = HIT_PAL, .mhz = 5658, .band = 'R', .chan = 1,
+                       .level_db = 30, .detail1 = 99};
+        ble_hit(&h);
+        printf("CYD-OK hittest\n");
     } else {
-        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info\n");
+        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
+               " fixnow, hittest, linkwin <adv_ms> <max_ms>\n");
     }
     fflush(stdout);
 }
@@ -2300,6 +2331,19 @@ void cyd_early_init(void) {
     splash_ms = now_ms();
 }
 
+/* Phone link window: the receiver's forced RX mode blocks Bluetooth, so stop
+ * capturing, hand the radio over, and talk to the phone for up to 4 s. */
+static void link_window(void) {
+    lcd_wait_idle();
+    sdr_release();
+    ble_link_open();
+    while (!ble_link_done()) {
+        usb_poll();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ble_link_close();
+}
+
 void cyd_app_run(void) {
     if (!dsp_init()) {
         ESP_LOGE(TAG, "out of memory for DSP buffers");
@@ -2327,6 +2371,7 @@ void cyd_app_run(void) {
     sdr_tune(app->tuned_mhz);
     apply_bandwidth();
     apply_gain();
+    ble_start();
     if (sweeping()) sweep_begin();
     view_reset();
     build_view();
@@ -2347,6 +2392,7 @@ void cyd_app_run(void) {
         boot_key_poll();
         usb_poll();
         log_poll();
+        if (ble_link_due(app->plugin != NULL)) link_window();
         if (app->plugin)
             plugin_pass();
         else

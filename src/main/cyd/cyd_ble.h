@@ -1,0 +1,53 @@
+/* Phone link over BLE: position and time from the companion app, hits back to
+ * it. Protocol: docs/ble-gps-protocol.md (version 1). */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    bool valid;        /* a position (not only a time) */
+    bool mock;         /* the phone reported a mock location */
+    int32_t lat_e7, lon_e7;
+    int16_t alt_m;
+    uint16_t hacc_dm;  /* 65535 = unknown */
+    uint32_t age_ms;   /* age of the position now (receipt age + phone's age) */
+} gps_fix_t;
+
+enum { HIT_SRC_FPV = 1, HIT_SRC_RADAR = 2, HIT_SIM = 0x80 /* or-ed into source: the simulator was on */ };
+enum { HIT_PAL = 1, HIT_NTSC, HIT_FM, HIT_DIGITAL, HIT_BURSTS, HIT_RADAR };
+
+typedef struct {
+    uint8_t source, cls;
+    uint16_t mhz;
+    char band;         /* 0 = none */
+    uint8_t chan;      /* 0 = none */
+    int8_t level_db;
+    uint16_t detail1, detail2;
+} ble_hit_t;
+
+void ble_start(void);
+bool ble_connected(void);
+/* The latest position; false when the phone never sent one. */
+bool gps_get(gps_fix_t *out);
+/* Unix seconds from the phone's clock, 0 when unknown. */
+uint32_t gps_utc_now(void);
+/* Ask the phone for a fresh fix (no-op when not connected). */
+void ble_request_fix(void);
+/* Queue a hit for the phone; stamps time and the current position. */
+void ble_hit(const ble_hit_t *h);
+/* "utc,lat,lon,acc_m" for CSV logs, fields empty when unknown. */
+void ble_pos_csv(char *buf, int n);
+/* Short status for the UI: "NO PHONE", "PHONE NO FIX", "GPS 4m 2s", "GPS OLD 3m" */
+void ble_status_text(char *buf, int n);
+/* Link windows (the SDR must not capture while one is open):
+ * if (ble_link_due(plugin)) { sdr_release(); ble_link_open();
+ *     while (!ble_link_done()) wait; ble_link_close(); } */
+bool ble_link_due(bool active);
+void ble_link_open(void);
+bool ble_link_done(void);
+void ble_link_close(void);
+bool ble_link_open_now(void);
+/* Window lengths in ms (USB "linkwin"; defaults 1500 / 4000). */
+void ble_link_timing(uint32_t adv_ms, uint32_t max_ms);
+/* Counters for diagnostics. */
+void ble_stats(uint32_t *fixes, uint32_t *hits_sent, uint32_t *hits_queued, uint32_t *connects);

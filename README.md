@@ -144,6 +144,37 @@ two simulated radars to the real captures: a TDWR-like 1.1 µs pulse on
 
 How it works and how it was tested: [docs/radar.md](docs/radar.md).
 
+## Phone link: positions for what the board finds
+
+The board has no GPS. The **ESP-SDR Companion** Android app
+([docs/android-app.md](docs/android-app.md), source in `android/`) gives it
+position and time over Bluetooth LE, and the board sends back every **hit**:
+an FPV VIDEO channel cell where it found analog video, an FM carrier or a
+digital-looking signal, and each RADAR once its pulse interval is measured. The app keeps them in its own
+log, shows them on a map (OpenStreetMap) and exports CSV, GPX and KML.
+
+* Pick the board once in the app (it shows as `ESP-SDR-XXXX`), start
+  logging, and keep the phone near the board. The status bar of a tool shows
+  the link: **NO PHONE**, **PHONE NO FIX**, or **GPS 4m 3s** (accuracy and
+  age of the last position).
+* The receiver and Bluetooth share one radio, and Bluetooth only works while
+  the SDR is stopped. So the board talks to the phone in short **link
+  windows**: about every 15 s while a tool runs and about 2 s after a hit,
+  each about 1 s long (at most 4 s). When no phone shows up, it backs off to
+  one window a minute. The tool's screen pauses during a window.
+* A hit gets the position of the phone's FIX closest to it in time: usually
+  one written about a second after the hit.
+* Hits made with SIM on are flagged as simulated and the app shows them
+  apart.
+* Hits also go to the evidence log in flash (`fpv_hits.csv`; RADAR events
+  gain UTC time and position columns), with or without a phone.
+
+The protocol, for the iOS app later or other clients:
+[docs/ble-gps-protocol.md](docs/ble-gps-protocol.md).
+`tools/ble_fake_phone.py` plays the phone from a PC with Bluetooth (`bleak`)
+for testing; the Windows Bluetooth stack connects slowly, so it misses some
+windows that a phone catches.
+
 ## USB: screenshots, files, log, remote taps
 
 The C5 has only the USB serial/JTAG port, so the SD card can't appear as a
@@ -159,6 +190,11 @@ python tools/cyd_usb.py COM12 getdir screenshots    copy SD files
 python tools/cyd_usb.py COM12 tap 160 120           tap the screen
 python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT screenshots
 ```
+
+`monitor --commands FILE` also sends each line added to FILE as a command:
+besides the ones above, `gps` (phone link state and last position), `fixnow`,
+`hittest` (queue a test hit for the phone) and `linkwin <adv_ms> <max_ms>`
+(longer link windows, for slow test clients).
 
 ## Frequency coverage
 
@@ -230,6 +266,9 @@ Screenshots (BOOT held 1 s) go to the SD card as
 `tools/cyd_usb.py` (see above). The card must be FAT32: ESP-IDF's FAT driver
 can't read exFAT, which larger cards come formatted with.
 
+**Updating from 0.3:** writing the app alone at 0x10000 keeps the settings
+and touch calibration (the partition table is unchanged).
+
 **Updating from 0.2 or older:** 0.3.0 adds a flash partition for the evidence
 log, so flash the complete `esp-sdr-cyd-c5.bin` at 0x0 (this also resets the
 settings and touch calibration), or write
@@ -289,6 +328,12 @@ copy of the new files for browsing. How the pieces fit together is in
   rotation on the board. One outdoor run found no radar: every candidate was
   Wi-Fi (channels 48 and 156), which tightened the pulse checks. A real radar
   has not been seen yet.
+* **Phone link** (2026-11-15): with the Android app on a Galaxy S24+ and
+  FPV SIM on, the phone connects 80–470 ms into a link window, writes its
+  position about 0.8 s later, and each hit arrives with the board's
+  position in a window of about 1 s; the FPV test transmitter keeps its
+  100 % PAL lock between windows. RADAR hits use the same path but were not
+  seen through to the phone yet.
 * The SD card on the development unit doesn't mount (probably exFAT); the
   evidence log in flash and USB screenshots work without it.
 * The band sweep and the 80 MHz display clock still need a check on

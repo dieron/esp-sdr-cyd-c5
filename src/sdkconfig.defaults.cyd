@@ -18,3 +18,23 @@ CONFIG_FATFS_LFN_HEAP=y
 # internal SRAM stays free for Wi-Fi: the RF dump owns a 128 KB bank of it.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# Phone link (docs/ble-gps-protocol.md): NimBLE GATT peripheral, one connection.
+# Internal RAM ends 0x40820000 (RF dump bank), so the host allocates from PSRAM
+# and the controller runs from flash.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+CONFIG_BT_NIMBLE_GATT_CLIENT=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
+CONFIG_BT_NIMBLE_NVS_PERSIST=n
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
+# Library mallocs over 512 bytes go to PSRAM: the BLE controller takes its
+# message buffers from the little internal heap the RF dump bank leaves.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512

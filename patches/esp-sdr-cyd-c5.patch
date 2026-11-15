@@ -14,7 +14,7 @@ index 1b19d83..e622f64 100644
 +idf_build_set_property(CYD_LCD_SPI_MHZ "${CYD_LCD_SPI_MHZ}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..30c5664 100644
+index bb82010..3bbd1e1 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
 @@ -65,10 +65,30 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
@@ -29,9 +29,9 @@ index bb82010..30c5664 100644
 +        message(FATAL_ERROR "ESP_SDR_CYD requires ESP32-C5")
 +    endif()
 +    list(APPEND sources "cyd/cyd_app.c" "cyd/cyd_display.c" "cyd/cyd_touch.c" "cyd/cyd_font.c" "cyd/cyd_sd.c"
-+        "cyd/fpv_dsp.c" "cyd/plug_fpv.c" "cyd/rdr_dsp.c" "cyd/plug_radar.c")
++        "cyd/fpv_dsp.c" "cyd/plug_fpv.c" "cyd/rdr_dsp.c" "cyd/plug_radar.c" "cyd/cyd_ble.c")
 +    list(APPEND target_includes "cyd")
-+    list(APPEND dependencies esp_driver_spi esp_driver_ledc fatfs sdmmc esp_driver_sdspi vfs esp_partition)
++    list(APPEND dependencies esp_driver_spi esp_driver_ledc fatfs sdmmc esp_driver_sdspi vfs esp_partition bt)
 +endif()
 +
  idf_component_register(SRCS "${receiver}" ${sources}
@@ -50,10 +50,10 @@ index bb82010..30c5664 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..5f196e1
+index 0000000..c3661e7
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2423 @@
+@@ -0,0 +1,2469 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -87,6 +87,7 @@ index 0000000..5f196e1
 +#include "freertos/task.h"
 +#include "nvs.h"
 +
++#include "cyd_ble.h"
 +#include "cyd_display.h"
 +#include "cyd_font.h"
 +#include "cyd_plugin.h"
@@ -96,7 +97,6 @@ index 0000000..5f196e1
 +
 +static const char *TAG = "cyd";
 +
-+#define FW_VERSION "0.3.0"
 +
 +/* ---------- layout (landscape 320x240) ---------- */
 +#define W        LCD_WIDTH
@@ -1188,6 +1188,12 @@ index 0000000..5f196e1
 +    } else if (app->capture_errors) {
 +        snprintf(b, sizeof(b), "ERR %u", app->capture_errors);
 +        text_add(W - 5 - text_width(b, 1), 15, 1, c_warn, b);
++    } else {
++        /* phone link: NO PHONE, PHONE NO FIX, GPS <accuracy> <age> */
++        gps_fix_t gf;
++        bool good = gps_get(&gf) && gf.valid && gf.age_ms < 30000;
++        ble_status_text(b, sizeof(b));
++        text_add(W - 5 - text_width(b, 1), 15, 1, good ? c_accent : c_dim, b);
 +    }
 +    int64_t t = now_ms();
 +    if (t - app->fps_shown_ms > 1000) {
@@ -2147,8 +2153,33 @@ index 0000000..5f196e1
 +    } else if (!strcmp(cmd, "info")) {
 +        printf("CYD-INFO version %s plugin %s tuned %u target %u paused %d\n", FW_VERSION,
 +               app->plugin ? app->plugin->name : "-", app->tuned_mhz, app->target_mhz, app->paused);
++    } else if (!strcmp(cmd, "gps")) {
++        gps_fix_t f;
++        uint32_t nf, ns, nq, nc;
++        char st[24];
++        ble_stats(&nf, &ns, &nq, &nc);
++        ble_status_text(st, sizeof(st));
++        bool have = gps_get(&f);
++        printf("CYD-GPS %s conn %d have %d valid %d lat %ld lon %ld alt %d acc_dm %u age_ms %lu utc %lu mock %d"
++               " fixes %lu hits_sent %lu queued %lu connects %lu\n",
++               st, ble_connected(), have, have && f.valid, have ? (long)f.lat_e7 : 0L, have ? (long)f.lon_e7 : 0L,
++               have ? f.alt_m : 0, have ? f.hacc_dm : 0, have ? (unsigned long)f.age_ms : 0UL,
++               (unsigned long)gps_utc_now(), have && f.mock, (unsigned long)nf, (unsigned long)ns,
++               (unsigned long)nq, (unsigned long)nc);
++    } else if (!strcmp(cmd, "linkwin") && a1 && a2) {
++        ble_link_timing((uint32_t)atoi(a1), (uint32_t)atoi(a2));
++        printf("CYD-OK linkwin %s %s\n", a1, a2);
++    } else if (!strcmp(cmd, "fixnow")) {
++        ble_request_fix();
++        printf("CYD-OK fixnow\n");
++    } else if (!strcmp(cmd, "hittest")) {
++        ble_hit_t h = {.source = HIT_SRC_FPV, .cls = HIT_PAL, .mhz = 5658, .band = 'R', .chan = 1,
++                       .level_db = 30, .detail1 = 99};
++        ble_hit(&h);
++        printf("CYD-OK hittest\n");
 +    } else {
-+        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info\n");
++        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
++               " fixnow, hittest, linkwin <adv_ms> <max_ms>\n");
 +    }
 +    fflush(stdout);
 +}
@@ -2356,6 +2387,19 @@ index 0000000..5f196e1
 +    splash_ms = now_ms();
 +}
 +
++/* Phone link window: the receiver's forced RX mode blocks Bluetooth, so stop
++ * capturing, hand the radio over, and talk to the phone for up to 4 s. */
++static void link_window(void) {
++    lcd_wait_idle();
++    sdr_release();
++    ble_link_open();
++    while (!ble_link_done()) {
++        usb_poll();
++        vTaskDelay(pdMS_TO_TICKS(10));
++    }
++    ble_link_close();
++}
++
 +void cyd_app_run(void) {
 +    if (!dsp_init()) {
 +        ESP_LOGE(TAG, "out of memory for DSP buffers");
@@ -2383,6 +2427,7 @@ index 0000000..5f196e1
 +    sdr_tune(app->tuned_mhz);
 +    apply_bandwidth();
 +    apply_gain();
++    ble_start();
 +    if (sweeping()) sweep_begin();
 +    view_reset();
 +    build_view();
@@ -2403,6 +2448,7 @@ index 0000000..5f196e1
 +        boot_key_poll();
 +        usb_poll();
 +        log_poll();
++        if (ble_link_due(app->plugin != NULL)) link_window();
 +        if (app->plugin)
 +            plugin_pass();
 +        else
@@ -2477,6 +2523,575 @@ index 0000000..5f196e1
 +        vTaskDelay(1);
 +    }
 +}
+diff --git a/main/cyd/cyd_ble.c b/main/cyd/cyd_ble.c
+new file mode 100644
+index 0000000..a76a812
+--- /dev/null
++++ b/main/cyd/cyd_ble.c
+@@ -0,0 +1,504 @@
++/* Phone link over BLE (NimBLE, GATT peripheral). The companion app connects,
++ * writes FIX records (position and time) and receives HIT records by
++ * indication. Protocol: docs/ble-gps-protocol.md (version 1). */
++#include "cyd_ble.h"
++#include "cyd_plugin.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "host/ble_hs.h"
++#include "host/util/util.h"
++#include "nimble/nimble_port.h"
++#include "nimble/nimble_port_freertos.h"
++#include "nvs.h"
++#include "services/gap/ble_svc_gap.h"
++#include "services/gatt/ble_svc_gatt.h"
++
++
++static const char *TAG = "ble";
++
++/* c5d7XXXX-5d2b-4f3a-9e61-0b1e5f7a3c42, little-endian byte order. */
++#define UUID_C5D7(x)                                                                                            \
++    BLE_UUID128_INIT(0x42, 0x3c, 0x7a, 0x5f, 0x1e, 0x0b, 0x61, 0x9e, 0x3a, 0x4f, 0x2b, 0x5d, (x) & 0xff, (x) >> 8, \
++                     0xd7, 0xc5)
++static const ble_uuid128_t uuid_svc = UUID_C5D7(0x0001);
++static const ble_uuid128_t uuid_fix = UUID_C5D7(0x0002);
++static const ble_uuid128_t uuid_cmd = UUID_C5D7(0x0003);
++static const ble_uuid128_t uuid_hit = UUID_C5D7(0x0004);
++static const ble_uuid128_t uuid_info = UUID_C5D7(0x0005);
++
++#define HITQ 64
++#define HIT_LEN 32
++#define CONN_NONE 0xffff
++
++static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
++static uint16_t h_cmd, h_hit;
++static volatile uint16_t conn = CONN_NONE;
++static volatile bool sub_cmd, sub_hit, started, synced, advertising, in_flight;
++static uint8_t own_addr_type;
++static char dev_name[16] = "ESP-SDR";
++static uint8_t cmd_seq;
++
++/* Last FIX, under lock. */
++static struct {
++    bool have, valid, mock;
++    int32_t lat, lon;
++    int16_t alt;
++    uint16_t hacc, age_ds;
++    uint32_t utc, got_ms;
++    bool have_utc;
++    uint32_t utc_base, utc_base_ms;
++} fix;
++
++/* Hit queue (PSRAM): oldest at q_tail. q_ms: uptime of each hit, q_age: age
++ * of the position stamped on it (ms, UINT32_MAX = none), so a FIX that comes
++ * soon after the hit can replace a staler one before sending. */
++static uint8_t (*q)[HIT_LEN];
++static uint32_t *q_ms, *q_age;
++static int q_head, q_tail, q_count;
++static uint16_t hit_seq, boot_no;
++static uint32_t n_fix, n_sent, n_conn;
++
++static uint32_t ms_now(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
++
++static void put16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
++static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
++static uint16_t get16(const uint8_t *p) { return p[0] | p[1] << 8; }
++static uint32_t get32(const uint8_t *p) { return get16(p) | (uint32_t)get16(p + 2) << 16; }
++
++static void advertise(void);
++static void pump(void);
++
++/* Link windows: the receiver holds the radio in a forced RX mode, so the
++ * board talks to the phone in short windows with the SDR stopped
++ * (docs/ble-gps-protocol.md). */
++static uint32_t win_adv_ms = 1500; /* close if the phone has not connected by then */
++static uint32_t win_max_ms = 4000;
++#define WIN_LINGER_MS 150
++static volatile bool win_open;
++static uint32_t win_t0, win_fix0, win_conn0, win_done_ms, last_win_end;
++static bool phone_seen;
++static unsigned misses;
++
++static void on_fix(const uint8_t *b, int len) {
++    if (len < 20 || b[0] < 1) return;
++    uint8_t fl = b[1];
++    uint32_t now = ms_now();
++    portENTER_CRITICAL(&lock);
++    fix.have = true;
++    fix.valid = fl & 1;
++    fix.mock = fl & 8;
++    if (fix.valid) {
++        fix.lat = (int32_t)get32(b + 2);
++        fix.lon = (int32_t)get32(b + 6);
++        fix.alt = (fl & 2) ? (int16_t)get16(b + 10) : 0;
++        fix.hacc = get16(b + 12);
++        fix.age_ds = get16(b + 18);
++        fix.got_ms = now;
++    }
++    if (fl & 4) {
++        fix.have_utc = true;
++        fix.utc_base = get32(b + 14);
++        fix.utc_base_ms = now;
++    }
++    n_fix++;
++    portEXIT_CRITICAL(&lock);
++}
++
++static int access_cb(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt, void *arg) {
++    (void)ch;
++    (void)ah;
++    int which = (int)(intptr_t)arg;
++    ESP_LOGD(TAG, "att op %d chr %d", ctxt->op, which);
++    if (which == 2 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
++        uint8_t b[32];
++        uint16_t len = 0;
++        ble_hs_mbuf_to_flat(ctxt->om, b, sizeof(b), &len); /* longer records: extra bytes dropped */
++        if (len < 20) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
++        on_fix(b, len);
++        return 0;
++    }
++    if (which == 5 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
++        char s[40];
++        int n = snprintf(s, sizeof(s), "ESP-SDR-C5 %s proto 1", FW_VERSION);
++        return os_mbuf_append(ctxt->om, s, n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
++    }
++    return 0; /* CMD and HIT have no value to read */
++}
++
++static const struct ble_gatt_svc_def svcs[] = {
++    {
++        .type = BLE_GATT_SVC_TYPE_PRIMARY,
++        .uuid = &uuid_svc.u,
++        .characteristics =
++            (struct ble_gatt_chr_def[]){
++                {.uuid = &uuid_fix.u, .access_cb = access_cb, .arg = (void *)2,
++                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
++                {.uuid = &uuid_cmd.u, .access_cb = access_cb, .arg = (void *)3, .flags = BLE_GATT_CHR_F_NOTIFY,
++                 .val_handle = &h_cmd},
++                {.uuid = &uuid_hit.u, .access_cb = access_cb, .arg = (void *)4, .flags = BLE_GATT_CHR_F_INDICATE,
++                 .val_handle = &h_hit},
++                {.uuid = &uuid_info.u, .access_cb = access_cb, .arg = (void *)5, .flags = BLE_GATT_CHR_F_READ},
++                {0},
++            },
++    },
++    {0},
++};
++
++static void send_cmd(uint8_t op, uint16_t arg) {
++    if (conn == CONN_NONE || !sub_cmd) return;
++    uint8_t b[4] = {op, cmd_seq++, 0, 0};
++    put16(b + 2, arg);
++    struct os_mbuf *om = ble_hs_mbuf_from_flat(b, sizeof(b));
++    if (om) ble_gatts_notify_custom(conn, h_cmd, om);
++}
++
++/* Send the oldest queued hit if the link is free. NimBLE task or app task. */
++static void pump(void) {
++    uint8_t b[HIT_LEN];
++    portENTER_CRITICAL(&lock);
++    bool go = conn != CONN_NONE && sub_hit && !in_flight && q_count > 0;
++    if (go) {
++        memcpy(b, q[q_tail], HIT_LEN);
++        in_flight = true;
++        /* a FIX received after the hit, closer to it than the stamped one */
++        uint32_t hm = q_ms[q_tail];
++        if (fix.have && fix.valid && (int32_t)(fix.got_ms - hm) >= 0) {
++            uint32_t d = fix.got_ms - hm + (fix.age_ds == 0xffff ? 0 : fix.age_ds * 100u);
++            if (d < q_age[q_tail]) {
++                put32(b + 16, (uint32_t)fix.lat);
++                put32(b + 20, (uint32_t)fix.lon);
++                put16(b + 24, fix.hacc);
++                put16(b + 26, d / 1000 > 65534 ? 0xffff : (uint16_t)(d / 1000));
++            }
++        }
++    }
++    uint16_t c = conn;
++    portEXIT_CRITICAL(&lock);
++    if (!go) return;
++    struct os_mbuf *om = ble_hs_mbuf_from_flat(b, HIT_LEN);
++    int rc = om ? ble_gatts_indicate_custom(c, h_hit, om) : BLE_HS_ENOMEM;
++    if (rc) {
++        in_flight = false; /* ble_link_done() tries again */
++        ESP_LOGW(TAG, "indicate %d", rc);
++    }
++}
++
++static int gap_cb(struct ble_gap_event *ev, void *arg) {
++    (void)arg;
++    switch (ev->type) {
++    case BLE_GAP_EVENT_CONNECT:
++        advertising = false;
++        if (ev->connect.status == 0 && !win_open) {
++            /* outside a window the receiver owns the radio */
++            ESP_LOGW(TAG, "connection outside a window: dropped");
++            ble_gap_terminate(ev->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
++        } else if (ev->connect.status == 0) {
++            conn = ev->connect.conn_handle;
++            n_conn++;
++            ESP_LOGI(TAG, "connected (window %d)", win_open);
++        } else {
++            ESP_LOGI(TAG, "connect failed %d", ev->connect.status);
++            advertise();
++        }
++        break;
++    case BLE_GAP_EVENT_DISCONNECT:
++        ESP_LOGI(TAG, "disconnected (%d)", ev->disconnect.reason);
++        conn = CONN_NONE;
++        sub_cmd = sub_hit = in_flight = false;
++        advertise();
++        break;
++    case BLE_GAP_EVENT_ADV_COMPLETE:
++        advertising = false;
++        advertise();
++        break;
++    case BLE_GAP_EVENT_SUBSCRIBE:
++        if (ev->subscribe.attr_handle == h_cmd) sub_cmd = ev->subscribe.cur_notify;
++        ESP_LOGD(TAG, "subscribe %s notify %d indicate %d", ev->subscribe.attr_handle == h_hit ? "HIT" : "CMD",
++                 ev->subscribe.cur_notify, ev->subscribe.cur_indicate);
++        if (ev->subscribe.attr_handle == h_hit) {
++            sub_hit = ev->subscribe.cur_indicate;
++            if (!sub_hit) in_flight = false;
++            pump();
++        }
++        break;
++    case BLE_GAP_EVENT_NOTIFY_TX:
++        if (ev->notify_tx.indication && ev->notify_tx.attr_handle == h_hit && ev->notify_tx.status != 0) {
++            if (ev->notify_tx.status != BLE_HS_EDONE) ESP_LOGW(TAG, "indication %d", ev->notify_tx.status);
++            portENTER_CRITICAL(&lock);
++            if (ev->notify_tx.status == BLE_HS_EDONE && q_count > 0) {
++                q_tail = (q_tail + 1) % HITQ;
++                q_count--;
++                n_sent++;
++            }
++            in_flight = false;
++            portEXIT_CRITICAL(&lock);
++            pump();
++        }
++        break;
++    case BLE_GAP_EVENT_MTU:
++        ESP_LOGI(TAG, "mtu %d", ev->mtu.value);
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++static void advertise(void) {
++    if (!win_open || !synced || advertising || conn != CONN_NONE) {
++        return;
++    }
++    struct ble_hs_adv_fields f = {0};
++    f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
++    f.uuids128 = (ble_uuid128_t *)&uuid_svc;
++    f.num_uuids128 = 1;
++    f.uuids128_is_complete = 1;
++    int rc = ble_gap_adv_set_fields(&f);
++    if (rc) {
++        ESP_LOGW(TAG, "adv fields %d", rc);
++        return;
++    }
++    struct ble_hs_adv_fields r = {0};
++    r.name = (uint8_t *)dev_name;
++    r.name_len = strlen(dev_name);
++    r.name_is_complete = 1;
++    ble_gap_adv_rsp_set_fields(&r);
++    /* 30-40 ms: the window is short, the phone must see it at once */
++    struct ble_gap_adv_params p = {.conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN,
++                                   .itvl_min = 48, .itvl_max = 64};
++    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
++    advertising = rc == 0;
++    if (rc) ESP_LOGW(TAG, "adv start %d", rc);
++}
++
++static void on_sync(void) {
++    ble_hs_util_ensure_addr(0);
++    ble_hs_id_infer_auto(0, &own_addr_type);
++    uint8_t a[6] = {0};
++    ble_hs_id_copy_addr(own_addr_type, a, NULL);
++    snprintf(dev_name, sizeof(dev_name), "ESP-SDR-%02X%02X", a[1], a[0]);
++    ble_svc_gap_device_name_set(dev_name);
++    ESP_LOGI(TAG, "ready as %s", dev_name);
++    synced = true;
++}
++
++static void on_reset(int reason) { ESP_LOGW(TAG, "host reset %d", reason); }
++
++static void host_task(void *arg) {
++    (void)arg;
++    nimble_port_run();
++    nimble_port_freertos_deinit();
++}
++
++void ble_start(void) {
++    if (started) return;
++    esp_log_level_set(TAG, ESP_LOG_INFO);
++    esp_log_level_set("NimBLE", ESP_LOG_WARN);
++    q = heap_caps_calloc(HITQ, HIT_LEN, MALLOC_CAP_SPIRAM);
++    q_ms = heap_caps_calloc(HITQ, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
++    q_age = heap_caps_calloc(HITQ, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
++    if (!q || !q_ms || !q_age) {
++        ESP_LOGE(TAG, "out of memory");
++        q = NULL;
++        return;
++    }
++    nvs_handle_t h;
++    if (nvs_open("espsdr", NVS_READWRITE, &h) == ESP_OK) {
++        nvs_get_u16(h, "boot", &boot_no);
++        boot_no++;
++        nvs_set_u16(h, "boot", boot_no);
++        nvs_commit(h);
++        nvs_close(h);
++    }
++    esp_err_t e = nimble_port_init();
++    if (e != ESP_OK) {
++        ESP_LOGE(TAG, "nimble init failed: %s", esp_err_to_name(e));
++        return;
++    }
++    ble_hs_cfg.sync_cb = on_sync;
++    ble_hs_cfg.reset_cb = on_reset;
++    ble_svc_gap_init();
++    ble_svc_gatt_init();
++    if (ble_gatts_count_cfg(svcs) || ble_gatts_add_svcs(svcs)) {
++        ESP_LOGE(TAG, "gatt setup failed");
++        return;
++    }
++    nimble_port_freertos_init(host_task);
++    started = true;
++}
++
++bool ble_connected(void) { return conn != CONN_NONE; }
++
++bool gps_get(gps_fix_t *o) {
++    uint32_t now = ms_now();
++    portENTER_CRITICAL(&lock);
++    bool ok = fix.have && fix.got_ms;
++    if (ok) {
++        o->valid = fix.valid;
++        o->mock = fix.mock;
++        o->lat_e7 = fix.lat;
++        o->lon_e7 = fix.lon;
++        o->alt_m = fix.alt;
++        o->hacc_dm = fix.hacc;
++        o->age_ms = now - fix.got_ms + (fix.age_ds == 0xffff ? 0 : fix.age_ds * 100u);
++    }
++    portEXIT_CRITICAL(&lock);
++    return ok;
++}
++
++uint32_t gps_utc_now(void) {
++    uint32_t now = ms_now(), u = 0;
++    portENTER_CRITICAL(&lock);
++    if (fix.have_utc) u = fix.utc_base + (now - fix.utc_base_ms) / 1000;
++    portEXIT_CRITICAL(&lock);
++    return u;
++}
++
++void ble_request_fix(void) { send_cmd(1, 0); }
++
++void ble_hit(const ble_hit_t *h) {
++    if (!q) return;
++    uint8_t b[HIT_LEN] = {0};
++    gps_fix_t f;
++    bool pos = gps_get(&f) && f.valid;
++    b[0] = 1;
++    b[1] = h->source;
++    put16(b + 6, h->mhz);
++    b[8] = (uint8_t)h->band;
++    b[9] = h->chan;
++    b[10] = h->cls;
++    b[11] = (uint8_t)h->level_db;
++    put32(b + 12, gps_utc_now());
++    put32(b + 16, pos ? (uint32_t)f.lat_e7 : 0x7fffffffu);
++    put32(b + 20, pos ? (uint32_t)f.lon_e7 : 0x7fffffffu);
++    put16(b + 24, pos ? f.hacc_dm : 0xffff);
++    put16(b + 26, pos ? (f.age_ms / 1000 > 65534 ? 0xffff : f.age_ms / 1000) : 0xffff);
++    put16(b + 28, h->detail1);
++    put16(b + 30, h->detail2);
++    portENTER_CRITICAL(&lock);
++    put16(b + 2, hit_seq++);
++    put16(b + 4, boot_no);
++    if (q_count == HITQ) { /* full: drop the oldest that is not in flight */
++        if (!in_flight) {
++            q_tail = (q_tail + 1) % HITQ;
++            q_count--;
++        }
++    }
++    if (q_count < HITQ) {
++        memcpy(q[q_head], b, HIT_LEN);
++        q_ms[q_head] = ms_now();
++        q_age[q_head] = pos ? f.age_ms : UINT32_MAX;
++        q_head = (q_head + 1) % HITQ;
++        q_count++;
++    }
++    portEXIT_CRITICAL(&lock);
++    pump();
++}
++
++void ble_pos_csv(char *buf, int n) {
++    gps_fix_t f;
++    uint32_t u = gps_utc_now();
++    char ut[12] = "";
++    if (u) snprintf(ut, sizeof(ut), "%lu", (unsigned long)u);
++    if (gps_get(&f) && f.valid && f.age_ms < 30000)
++        snprintf(buf, n, "%s,%s%ld.%07ld,%s%ld.%07ld,%u", ut, f.lat_e7 < 0 ? "-" : "",
++                 labs((long)f.lat_e7) / 10000000, labs((long)f.lat_e7) % 10000000, f.lon_e7 < 0 ? "-" : "",
++                 labs((long)f.lon_e7) / 10000000, labs((long)f.lon_e7) % 10000000,
++                 (unsigned)(f.hacc_dm == 0xffff ? 0 : (f.hacc_dm + 5) / 10));
++    else
++        snprintf(buf, n, "%s,,,", ut);
++}
++
++void ble_status_text(char *buf, int n) {
++    gps_fix_t f;
++    bool have = gps_get(&f);
++    if (!started)
++        snprintf(buf, n, "BT OFF");
++    else if (have && f.valid) {
++        unsigned age = (unsigned)(f.age_ms / 1000);
++        if (age < 100)
++            snprintf(buf, n, "GPS %um %us", (unsigned)(f.hacc_dm == 0xffff ? 999 : (f.hacc_dm + 5) / 10), age);
++        else
++            snprintf(buf, n, "GPS OLD %um", age / 60);
++    } else if (have)
++        snprintf(buf, n, "PHONE NO FIX");
++    else
++        snprintf(buf, n, "NO PHONE");
++}
++
++void ble_stats(uint32_t *fixes, uint32_t *sent, uint32_t *queued, uint32_t *connects) {
++    *fixes = n_fix;
++    *sent = n_sent;
++    *queued = q_count;
++    *connects = n_conn;
++}
++
++/* ---------- link windows ---------- */
++
++bool ble_link_due(bool active) {
++    if (!started || !synced || win_open) return false;
++    uint32_t since = ms_now() - last_win_end;
++    /* phone there last time: every 15 s, and 2 s after a hit; absent: back
++     * off to 20 s, then 60 s */
++    uint32_t period = phone_seen ? 15000 : misses < 3 ? 20000 : 60000;
++    if (q_count > 0 && since > (phone_seen ? 2000 : period)) return true;
++    return active && since > period;
++}
++
++void ble_link_open(void) {
++    win_t0 = ms_now();
++    win_fix0 = n_fix;
++    win_conn0 = n_conn;
++    win_done_ms = 0;
++    win_open = true;
++    advertise();
++}
++
++bool ble_link_done(void) {
++    uint32_t now = ms_now(), t = now - win_t0;
++    /* advertising can fail while the controller still winds down an earlier
++     * connection attempt: retry every 100 ms */
++    static uint32_t last_try;
++    if (!advertising && conn == CONN_NONE && now - last_try > 100) {
++        last_try = now;
++        advertise();
++    }
++    pump(); /* a failed indication is retried here */
++    if (t > win_max_ms) return true;
++    if (conn == CONN_NONE) return t > win_adv_ms || (n_conn != win_conn0 && t > 300); /* came and went */
++    if (n_fix == win_fix0 || (sub_hit && q_count > 0)) return false;
++    if (!win_done_ms) win_done_ms = now;
++    return now - win_done_ms > WIN_LINGER_MS;
++}
++
++void ble_link_close(void) {
++    win_open = false;
++    int rc = ble_gap_adv_stop(); /* whatever the flag says */
++    (void)rc;
++    advertising = false;
++    uint16_t c = conn;
++    if (c != CONN_NONE) {
++        ble_gap_terminate(c, BLE_ERR_REM_USER_CONN_TERM);
++        for (int i = 0; i < 50 && conn != CONN_NONE; i++) vTaskDelay(pdMS_TO_TICKS(10));
++    }
++    phone_seen = n_conn != win_conn0;
++    misses = phone_seen ? 0 : misses + 1;
++    last_win_end = ms_now();
++    ESP_LOGI(TAG, "window %lu ms, phone %s, fixes %lu, queued %d", (unsigned long)(last_win_end - win_t0),
++             phone_seen ? "yes" : "no", (unsigned long)(n_fix - win_fix0), q_count);
++}
++
++bool ble_link_open_now(void) { return win_open; }
++
++void ble_link_timing(uint32_t adv_ms, uint32_t max_ms) {
++    if (adv_ms >= 300 && adv_ms <= 20000) win_adv_ms = adv_ms;
++    if (max_ms >= win_adv_ms && max_ms <= 30000) win_max_ms = max_ms;
++}
+diff --git a/main/cyd/cyd_ble.h b/main/cyd/cyd_ble.h
+new file mode 100644
+index 0000000..5d26273
+--- /dev/null
++++ b/main/cyd/cyd_ble.h
+@@ -0,0 +1,53 @@
++/* Phone link over BLE: position and time from the companion app, hits back to
++ * it. Protocol: docs/ble-gps-protocol.md (version 1). */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct {
++    bool valid;        /* a position (not only a time) */
++    bool mock;         /* the phone reported a mock location */
++    int32_t lat_e7, lon_e7;
++    int16_t alt_m;
++    uint16_t hacc_dm;  /* 65535 = unknown */
++    uint32_t age_ms;   /* age of the position now (receipt age + phone's age) */
++} gps_fix_t;
++
++enum { HIT_SRC_FPV = 1, HIT_SRC_RADAR = 2, HIT_SIM = 0x80 /* or-ed into source: the simulator was on */ };
++enum { HIT_PAL = 1, HIT_NTSC, HIT_FM, HIT_DIGITAL, HIT_BURSTS, HIT_RADAR };
++
++typedef struct {
++    uint8_t source, cls;
++    uint16_t mhz;
++    char band;         /* 0 = none */
++    uint8_t chan;      /* 0 = none */
++    int8_t level_db;
++    uint16_t detail1, detail2;
++} ble_hit_t;
++
++void ble_start(void);
++bool ble_connected(void);
++/* The latest position; false when the phone never sent one. */
++bool gps_get(gps_fix_t *out);
++/* Unix seconds from the phone's clock, 0 when unknown. */
++uint32_t gps_utc_now(void);
++/* Ask the phone for a fresh fix (no-op when not connected). */
++void ble_request_fix(void);
++/* Queue a hit for the phone; stamps time and the current position. */
++void ble_hit(const ble_hit_t *h);
++/* "utc,lat,lon,acc_m" for CSV logs, fields empty when unknown. */
++void ble_pos_csv(char *buf, int n);
++/* Short status for the UI: "NO PHONE", "PHONE NO FIX", "GPS 4m 2s", "GPS OLD 3m" */
++void ble_status_text(char *buf, int n);
++/* Link windows (the SDR must not capture while one is open):
++ * if (ble_link_due(plugin)) { sdr_release(); ble_link_open();
++ *     while (!ble_link_done()) wait; ble_link_close(); } */
++bool ble_link_due(bool active);
++void ble_link_open(void);
++bool ble_link_done(void);
++void ble_link_close(void);
++bool ble_link_open_now(void);
++/* Window lengths in ms (USB "linkwin"; defaults 1500 / 4000). */
++void ble_link_timing(uint32_t adv_ms, uint32_t max_ms);
++/* Counters for diagnostics. */
++void ble_stats(uint32_t *fixes, uint32_t *hits_sent, uint32_t *hits_queued, uint32_t *connects);
 diff --git a/main/cyd/cyd_board.h b/main/cyd/cyd_board.h
 new file mode 100644
 index 0000000..c3f3b4b
@@ -2867,10 +3482,10 @@ index 0000000..f025c0a
 +const char *font_glyph(char c);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..42a5872
+index 0000000..5872b92
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,82 @@
 +#pragma once
 +/* Plugins: specialised screens that run their own capture plan.
 + *
@@ -2883,6 +3498,8 @@ index 0000000..42a5872
 + * the frame rate; BOOT still pauses and takes screenshots. */
 +#include <stdbool.h>
 +#include <stdint.h>
++
++#define FW_VERSION "0.4.0"
 +
 +#include "sdr_rx.h"
 +
@@ -4005,10 +4622,10 @@ index 0000000..227a927
 +int fpv_sim_pixel(int r, int rows, int x);
 diff --git a/main/cyd/plug_fpv.c b/main/cyd/plug_fpv.c
 new file mode 100644
-index 0000000..3f3682e
+index 0000000..ac6788a
 --- /dev/null
 +++ b/main/cyd/plug_fpv.c
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,851 @@
 +/* FPV VIDEO: find analog 5.8 GHz video transmitters, tell PAL from NTSC and
 + * rebuild their picture.
 + *
@@ -4035,6 +4652,7 @@ index 0000000..3f3682e
 +#include "esp_random.h"
 +#include "esp_timer.h"
 +
++#include "cyd_ble.h"
 +#include "cyd_plugin.h"
 +#include "fpv_dsp.h"
 +
@@ -4072,6 +4690,13 @@ index 0000000..3f3682e
 +static const char *class_names[] = {"", "QUIET", "VIDEO", "FM", "DIGITAL?", "BURSTY"};
 +
 +typedef struct {
++    uint8_t cls;      /* HIT_* last sent, 0 = none */
++    int16_t level_q4; /* level when last sent */
++    int64_t seen_ms;  /* last verify that found a signal */
++    int64_t sent_ms;
++} hitmem_t;
++
++typedef struct {
 +    int16_t level_q4; /* dBFS, survey */
 +    uint8_t cls, std, fails;
 +    int64_t verified_ms;
@@ -4104,6 +4729,7 @@ index 0000000..3f3682e
 +    bool sim;
 +    /* scan */
 +    chres_t res[ROWS][COLS];
++    hitmem_t hm[ROWS][COLS]; /* hits sent to the phone */
 +    int16_t col_q4[UI_W];
 +    bool col_valid[UI_W];
 +    int step;
@@ -4176,6 +4802,7 @@ index 0000000..3f3682e
 +    }
 +    esp_log_level_set(TAG, ESP_LOG_INFO); /* the receiver mutes every tag but "cyd" */
 +    st->mode = M_SCAN;
++    memset(st->hm, 0, sizeof(st->hm));
 +    st->step = 0;
 +    st->nverify = st->iverify = 0;
 +    st->sweep_t0_ms = ui_now_ms();
@@ -4296,6 +4923,42 @@ index 0000000..3f3682e
 +    }
 +}
 +
++/* A hit for the phone and the evidence log (docs/ble-gps-protocol.md): a cell
++ * found with a signal for the first time since start, a class change, back
++ * after 60 s, or 6 dB stronger than when last sent (at most every 10 s). FM
++ * and digital-looking cells need 12 dB over the floor. */
++static void maybe_hit(int r, int k, const chres_t *e, unsigned lock_pct) {
++    if (e->cls != CL_VIDEO && e->cls != CL_FM && e->cls != CL_DIGITAL) return;
++    hitmem_t *m = &st->hm[r][k];
++    int64_t t = ui_now_ms();
++    uint8_t hc = e->cls == CL_VIDEO ? (e->std == FPV_STD_NTSC ? HIT_NTSC : HIT_PAL)
++                 : e->cls == CL_FM  ? HIT_FM
++                                    : HIT_DIGITAL;
++    int db = (e->level_q4 - st->floor_q4) / 4;
++    /* FM and "digital" near the floor are mostly noise; line sync is not */
++    if (hc != HIT_PAL && hc != HIT_NTSC && db < 12) return;
++    bool send = !m->cls || hc != m->cls || t - m->seen_ms > 60000 ||
++                (e->level_q4 >= m->level_q4 + 6 * 4 && t - m->sent_ms > 10000);
++    m->seen_ms = t;
++    if (!send) return;
++    m->cls = hc;
++    m->level_q4 = e->level_q4;
++    m->sent_ms = t;
++    if (lock_pct > 100) lock_pct = 100;
++    ble_hit_t h = {.source = HIT_SRC_FPV | (st->sim ? HIT_SIM : 0), .cls = hc, .mhz = chan_mhz[r][k],
++                   .band = row_names[r], .chan = (uint8_t)(k + 1), .level_db = (int8_t)(db > 127 ? 127 : db),
++                   .detail1 = (uint16_t)lock_pct};
++    ble_hit(&h);
++    static const char *hn[] = {"", "PAL", "NTSC", "FM", "DIGITAL", "BURSTS", "RADAR"};
++    char pos[64], line[128];
++    ble_pos_csv(pos, sizeof(pos));
++    /* uptime s, utc, lat, lon, acc m, cell, MHz, class, dB over floor, lock %, sim */
++    snprintf(line, sizeof(line), "%lld,%s,%c%d,%u,%s,%d,%u%s", (long long)(t / 1000), pos, row_names[r], k + 1,
++             chan_mhz[r][k], hn[hc], db, lock_pct, st->sim ? ",sim" : "");
++    ESP_LOGI(TAG, "hit %s", line);
++    ui_log_append("fpv_hits.csv", line);
++}
++
 +static void verify_process(const uint32_t *w, const plug_capture_t *c) {
 +    fpv_analysis_t a;
 +    int64_t t0 = ui_now_ms();
@@ -4333,6 +4996,7 @@ index 0000000..3f3682e
 +            e->env = a.env_x100;
 +            e->duty = a.duty_pct;
 +            e->verified_ms = t0;
++            maybe_hit(r, k, e, a.expected ? (unsigned)(a.matched * 100 / a.expected) : 0);
 +        }
 +    ESP_LOGI(TAG, "verify %u MHz: %s%s carrier %+d kHz env %d duty %d edges %d matched %d/%d", c->mhz,
 +             class_names[cls], lock ? (a.standard == FPV_STD_PAL ? " PAL" : " NTSC") : "", (int)rest_khz, a.env_x100,
@@ -4815,10 +5479,10 @@ index 0000000..3f3682e
 +};
 diff --git a/main/cyd/plug_radar.c b/main/cyd/plug_radar.c
 new file mode 100644
-index 0000000..795f0e6
+index 0000000..a2b7710
 --- /dev/null
 +++ b/main/cyd/plug_radar.c
-@@ -0,0 +1,672 @@
+@@ -0,0 +1,694 @@
 +/* RADAR: find pulsed radars in 5240-5800 MHz (weather radars, the radars the
 + * Wi-Fi DFS channels must give way to) and show how they transmit.
 + *
@@ -4849,6 +5513,7 @@ index 0000000..795f0e6
 +#include "esp_timer.h"
 +
 +#include "cyd_display.h"
++#include "cyd_ble.h"
 +#include "cyd_plugin.h"
 +#include "cyd_sd.h"
 +#include "rdr_dsp.h"
@@ -4908,6 +5573,7 @@ index 0000000..795f0e6
 +    event_t ev[NEV];
 +    int nev, evi;
 +    int64_t last_heard_ms[RDR_MAX_RADARS]; /* per scan slot, for "again" events */
++    bool hit_sent[RDR_MAX_RADARS];         /* sent to the phone since then */
 +    rdr_snap_t snap;
 +    int64_t iq_ms, sum_ms; /* last raw pulse / summary written to the card */
 +    /* stats */
@@ -4989,6 +5655,18 @@ index 0000000..795f0e6
 +
 +/* ---------- events ---------- */
 +
++/* A hit for the phone (docs/ble-gps-protocol.md): only once the pulse
++ * interval is measured, so Wi-Fi fragments that look like pulses ("?") stay
++ * off the map. */
++static void radar_hit(const rdr_radar_t *r) {
++    int db = level_db(r, false);
++    uint32_t mhz = ((uint32_t)r->freq_khz + 500) / 1000, w = r->width_ns / 10, pri = r->pri_ns / 1000;
++    ble_hit_t h = {.source = HIT_SRC_RADAR | (st->sim ? HIT_SIM : 0), .cls = HIT_RADAR, .mhz = (uint16_t)mhz,
++                   .level_db = (int8_t)(db > 127 ? 127 : db), .detail1 = (uint16_t)(w > 65535 ? 65535 : w),
++                   .detail2 = (uint16_t)(pri > 65535 ? 0 : pri)};
++    ble_hit(&h);
++}
++
 +static void add_event(const rdr_radar_t *r, bool again) {
 +    event_t *e = &st->ev[st->evi];
 +    st->evi = (st->evi + 1) % NEV;
@@ -5003,10 +5681,13 @@ index 0000000..795f0e6
 +    snprintf(line, sizeof(line), "%lld,%.3f,%.2f,%d,%u,%d,%s%s", (long long)(e->ms / 1000), r->freq_khz / 1000.0,
 +             r->width_ns / 1000.0, (int)r->chirp_khz, (unsigned)(r->pri_ns / 1000), e->db, again ? "again" : "new",
 +             st->sim ? ",sim" : "");
-+    ESP_LOGI(TAG, "event %s", line);
-+    ui_log_append("radar_events.csv", line);
++    char pos[64], full[176];
++    ble_pos_csv(pos, sizeof(pos));
++    snprintf(full, sizeof(full), "%s,%s", line, pos); /* position after the sim flag: utc,lat,lon,acc_m */
++    ESP_LOGI(TAG, "event %s", full);
++    ui_log_append("radar_events.csv", full);
 +    lcd_wait_idle();
-+    sd_append_line("radar", "radar_log.csv", line);
++    sd_append_line("radar", "radar_log.csv", full);
 +}
 +
 +/* ---------- evidence on the SD card ----------
@@ -5125,10 +5806,14 @@ index 0000000..795f0e6
 +            for (int k = 0; k < RDR_MAX_RADARS; k++) {
 +                const rdr_radar_t *r = &st->scan.r[k];
 +                if (!radar_like(r) || r->last_ps < t0_ps) continue;
-+                if (st->last_heard_ms[k] == 0)
-+                    add_event(r, false);
-+                else if (t - st->last_heard_ms[k] > 60000)
-+                    add_event(r, true);
++                if (st->last_heard_ms[k] == 0 || t - st->last_heard_ms[k] > 60000) {
++                    add_event(r, st->last_heard_ms[k] != 0);
++                    st->hit_sent[k] = false;
++                }
++                if (!st->hit_sent[k] && r->pri_ns) {
++                    radar_hit(r);
++                    st->hit_sent[k] = true;
++                }
 +                st->last_heard_ms[k] = t;
 +            }
 +        }
@@ -5466,6 +6151,7 @@ index 0000000..795f0e6
 +            rdr_track_init(&st->scan);
 +            memset(st->col_ms, 0, sizeof(st->col_ms));
 +            memset(st->last_heard_ms, 0, sizeof(st->last_heard_ms));
++            memset(st->hit_sent, 0, sizeof(st->hit_sent));
 +            st->sweeps = 0;
 +            break;
 +        case 3: st->log_open = true; break;
@@ -6276,10 +6962,10 @@ index 0000000..4fe3506
 +                 int64_t t0_ps);
 diff --git a/main/cyd/sdr_rx.h b/main/cyd/sdr_rx.h
 new file mode 100644
-index 0000000..0c27fa5
+index 0000000..c26a683
 --- /dev/null
 +++ b/main/cyd/sdr_rx.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,44 @@
 +#pragma once
 +/* On-device receiver API for the CYD front end. Implemented in
 + * main/families/c5_c6_c61/receiver.c when ESP_SDR_CYD is defined. */
@@ -6317,15 +7003,37 @@ index 0000000..0c27fa5
 + * captures: the modem owns the whole bank while sdr_capture() runs. */
 +#define SDR_SCRATCH_BYTES 65536u
 +void *sdr_scratch(void);
++/* Hand the radio back to the normal PHY (Bluetooth): drop the forced RX test
++ * mode and forced gain. The next sdr_capture() sets the receiver up again. */
++void sdr_release(void);
 +
 +/* Provided by main/cyd/cyd_app.c */
 +void cyd_early_init(void);
 +void cyd_app_run(void);
 diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
-index 7d380c3..1ae4f84 100644
+index 7d380c3..7ef442c 100644
 --- a/main/families/c5_c6_c61/receiver.c
 +++ b/main/families/c5_c6_c61/receiver.c
-@@ -131,6 +131,10 @@ extern unsigned phy_chip_i2c_readReg(unsigned, unsigned, unsigned);
+@@ -85,9 +85,18 @@ static void reply(const char *s) {
+ #include "burst_gain.h"
+ #include "burst_limits.h"
+ 
++#ifdef ESP_SDR_CYD
++static bool rx_released; /* sdr_release(): Wi-Fi promiscuous mode off */
++#endif
+ static void prepare_rx(void) {
+     static unsigned calibrated_mhz;
+     if (rx_ready && !rx_recalibration_stale()) return;
++#ifdef ESP_SDR_CYD
++    if (rx_released) {
++        esp_wifi_set_promiscuous(true);
++        rx_released = false;
++    }
++#endif
+ #if CONFIG_IDF_TARGET_ESP32C61
+     burst_gain_mirror(-1);
+     if (gain_defaults_saved) {
+@@ -131,6 +140,10 @@ extern unsigned phy_chip_i2c_readReg(unsigned, unsigned, unsigned);
  extern void phy_i2c_writeReg(unsigned, unsigned, unsigned, unsigned);
  static bool probe_capture;
  #endif
@@ -6336,7 +7044,7 @@ index 7d380c3..1ae4f84 100644
  static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
  #if CONFIG_IDF_TARGET_ESP32C6
      if (divider != 0 && divider != 1 && divider != 6) {
-@@ -138,6 +142,18 @@ static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
+@@ -138,6 +151,18 @@ static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
          return false;
      }
  #endif
@@ -6355,7 +7063,7 @@ index 7d380c3..1ae4f84 100644
      prepare_rx();
  
      for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
-@@ -185,25 +201,69 @@ static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
+@@ -185,25 +210,80 @@ static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
  #endif
      REG_WRITE(SRAM_OWNER_REG, owner);
      rx_analog_restore(analog_saved);
@@ -6394,6 +7102,17 @@ index 7d380c3..1ae4f84 100644
 +}
 +unsigned sdr_frequency(void) {
 +    return frequency_mhz;
++}
++extern void phy_pbus_clear_reg(void);
++void sdr_release(void) {
++#if CONFIG_IDF_TARGET_ESP32C5
++    gain_write(0, 0);
++#endif
++    phy_pbus_clear_reg();
++    /* promiscuous Wi-Fi RX keeps winning the radio over Bluetooth */
++    esp_wifi_set_promiscuous(false);
++    rx_released = true;
++    rx_ready = false;
 +}
 +void *sdr_scratch(void) {
 +    return (void *)0x40820000; /* reserved with the dump bank (chip.h); IQ_BUFFER starts at 0x40830000 */
@@ -6437,7 +7156,7 @@ index 7d380c3..1ae4f84 100644
  
  static bool spectrum_acquire(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed) {
      bool ok = acquire_iq(n, rate, elapsed);
-@@ -273,6 +333,38 @@ static bool ring_test(const char *line) {
+@@ -273,6 +353,38 @@ static bool ring_test(const char *line) {
  
  static void handle_command(char *line);
  
@@ -6476,7 +7195,7 @@ index 7d380c3..1ae4f84 100644
  void app_main(void) {
  
      esp_log_level_set("*", ESP_LOG_NONE);
-@@ -303,6 +395,7 @@ void app_main(void) {
+@@ -303,6 +415,7 @@ void app_main(void) {
      burst_serial_init();
      burst_serial_serve(handle_command);
  }
@@ -6495,10 +7214,10 @@ index 599c408..c0b8422 100644
 +log,      data, 0x40,    0x410000, 2M,
 diff --git a/sdkconfig.defaults.cyd b/sdkconfig.defaults.cyd
 new file mode 100644
-index 0000000..7b1c81c
+index 0000000..f24061d
 --- /dev/null
 +++ b/sdkconfig.defaults.cyd
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,40 @@
 +# RockBase NM-CYD-C5 standalone viewer. Load after sdkconfig.defaults.esp32c5:
 +#   -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32c5;sdkconfig.defaults.cyd" -DESP_SDR_CYD=ON
 +#
@@ -6519,3 +7238,23 @@ index 0000000..7b1c81c
 +# internal SRAM stays free for Wi-Fi: the RF dump owns a 128 KB bank of it.
 +CONFIG_SPIRAM=y
 +CONFIG_SPIRAM_IGNORE_NOTFOUND=y
++
++# Phone link (docs/ble-gps-protocol.md): NimBLE GATT peripheral, one connection.
++# Internal RAM ends 0x40820000 (RF dump bank), so the host allocates from PSRAM
++# and the controller runs from flash.
++CONFIG_BT_ENABLED=y
++CONFIG_BT_NIMBLE_ENABLED=y
++CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
++CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
++CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
++CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
++CONFIG_BT_NIMBLE_GATT_CLIENT=n
++CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
++CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
++CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
++CONFIG_BT_NIMBLE_NVS_PERSIST=n
++CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
++CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
++# Library mallocs over 512 bytes go to PSRAM: the BLE controller takes its
++# message buffers from the little internal heap the RF dump bank leaves.
++CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512

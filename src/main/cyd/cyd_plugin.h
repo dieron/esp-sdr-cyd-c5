@@ -11,6 +11,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define FW_VERSION "0.4.0"
+
 #include "sdr_rx.h"
 
 #define UI_W        320

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- pin -->
+    <path android:fillColor="#FFFF5A36"
+        android:pathData="M54,36c-7.2,0 -13,5.8 -13,13c0,9.8 13,23 13,23s13,-13.2 13,-23c0,-7.2 -5.8,-13 -13,-13zM54,54.5c-3,0 -5.5,-2.5 -5.5,-5.5s2.5,-5.5 5.5,-5.5s5.5,2.5 5.5,5.5s-2.5,5.5 -5.5,5.5z" />
+    <!-- waves -->
+    <path android:strokeColor="#FF36C2FF" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M36,38c-3,3.2 -4.6,7 -4.6,11.2M72,38c3,3.2 4.6,7 4.6,11.2" />
+    <path android:strokeColor="#FF36C2FF" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M30,32c-4.6,4.8 -7,10.6 -7,17.2M78,32c4.6,4.8 7,10.6 7,17.2" />
+</vector>

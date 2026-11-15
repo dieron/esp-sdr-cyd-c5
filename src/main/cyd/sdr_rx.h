@@ -35,6 +35,9 @@ sdr_status_t sdr_capture(unsigned n, unsigned rate_code, const uint32_t **sample
  * captures: the modem owns the whole bank while sdr_capture() runs. */
 #define SDR_SCRATCH_BYTES 65536u
 void *sdr_scratch(void);
+/* Hand the radio back to the normal PHY (Bluetooth): drop the forced RX test
+ * mode and forced gain. The next sdr_capture() sets the receiver up again. */
+void sdr_release(void);
 
 /* Provided by main/cyd/cyd_app.c */
 void cyd_early_init(void);

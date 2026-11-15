@@ -24,6 +24,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 
+#include "cyd_ble.h"
 #include "cyd_plugin.h"
 #include "fpv_dsp.h"
 
@@ -61,6 +62,13 @@ enum { CL_NONE, CL_QUIET, CL_VIDEO, CL_FM, CL_DIGITAL, CL_BURSTY };
 static const char *class_names[] = {"", "QUIET", "VIDEO", "FM", "DIGITAL?", "BURSTY"};
 
 typedef struct {
+    uint8_t cls;      /* HIT_* last sent, 0 = none */
+    int16_t level_q4; /* level when last sent */
+    int64_t seen_ms;  /* last verify that found a signal */
+    int64_t sent_ms;
+} hitmem_t;
+
+typedef struct {
     int16_t level_q4; /* dBFS, survey */
     uint8_t cls, std, fails;
     int64_t verified_ms;
@@ -93,6 +101,7 @@ typedef struct {
     bool sim;
     /* scan */
     chres_t res[ROWS][COLS];
+    hitmem_t hm[ROWS][COLS]; /* hits sent to the phone */
     int16_t col_q4[UI_W];
     bool col_valid[UI_W];
     int step;
@@ -165,6 +174,7 @@ static bool fpv_start(void) {
     }
     esp_log_level_set(TAG, ESP_LOG_INFO); /* the receiver mutes every tag but "cyd" */
     st->mode = M_SCAN;
+    memset(st->hm, 0, sizeof(st->hm));
     st->step = 0;
     st->nverify = st->iverify = 0;
     st->sweep_t0_ms = ui_now_ms();
@@ -285,6 +295,42 @@ static void sweep_done(void) {
     }
 }
 
+/* A hit for the phone and the evidence log (docs/ble-gps-protocol.md): a cell
+ * found with a signal for the first time since start, a class change, back
+ * after 60 s, or 6 dB stronger than when last sent (at most every 10 s). FM
+ * and digital-looking cells need 12 dB over the floor. */
+static void maybe_hit(int r, int k, const chres_t *e, unsigned lock_pct) {
+    if (e->cls != CL_VIDEO && e->cls != CL_FM && e->cls != CL_DIGITAL) return;
+    hitmem_t *m = &st->hm[r][k];
+    int64_t t = ui_now_ms();
+    uint8_t hc = e->cls == CL_VIDEO ? (e->std == FPV_STD_NTSC ? HIT_NTSC : HIT_PAL)
+                 : e->cls == CL_FM  ? HIT_FM
+                                    : HIT_DIGITAL;
+    int db = (e->level_q4 - st->floor_q4) / 4;
+    /* FM and "digital" near the floor are mostly noise; line sync is not */
+    if (hc != HIT_PAL && hc != HIT_NTSC && db < 12) return;
+    bool send = !m->cls || hc != m->cls || t - m->seen_ms > 60000 ||
+                (e->level_q4 >= m->level_q4 + 6 * 4 && t - m->sent_ms > 10000);
+    m->seen_ms = t;
+    if (!send) return;
+    m->cls = hc;
+    m->level_q4 = e->level_q4;
+    m->sent_ms = t;
+    if (lock_pct > 100) lock_pct = 100;
+    ble_hit_t h = {.source = HIT_SRC_FPV | (st->sim ? HIT_SIM : 0), .cls = hc, .mhz = chan_mhz[r][k],
+                   .band = row_names[r], .chan = (uint8_t)(k + 1), .level_db = (int8_t)(db > 127 ? 127 : db),
+                   .detail1 = (uint16_t)lock_pct};
+    ble_hit(&h);
+    static const char *hn[] = {"", "PAL", "NTSC", "FM", "DIGITAL", "BURSTS", "RADAR"};
+    char pos[64], line[128];
+    ble_pos_csv(pos, sizeof(pos));
+    /* uptime s, utc, lat, lon, acc m, cell, MHz, class, dB over floor, lock %, sim */
+    snprintf(line, sizeof(line), "%lld,%s,%c%d,%u,%s,%d,%u%s", (long long)(t / 1000), pos, row_names[r], k + 1,
+             chan_mhz[r][k], hn[hc], db, lock_pct, st->sim ? ",sim" : "");
+    ESP_LOGI(TAG, "hit %s", line);
+    ui_log_append("fpv_hits.csv", line);
+}
+
 static void verify_process(const uint32_t *w, const plug_capture_t *c) {
     fpv_analysis_t a;
     int64_t t0 = ui_now_ms();
@@ -322,6 +368,7 @@ static void verify_process(const uint32_t *w, const plug_capture_t *c) {
             e->env = a.env_x100;
             e->duty = a.duty_pct;
             e->verified_ms = t0;
+            maybe_hit(r, k, e, a.expected ? (unsigned)(a.matched * 100 / a.expected) : 0);
         }
     ESP_LOGI(TAG, "verify %u MHz: %s%s carrier %+d kHz env %d duty %d edges %d matched %d/%d", c->mhz,
              class_names[cls], lock ? (a.standard == FPV_STD_PAL ? " PAL" : " NTSC") : "", (int)rest_khz, a.env_x100,

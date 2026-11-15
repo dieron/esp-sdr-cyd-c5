@@ -28,6 +28,7 @@
 #include "esp_timer.h"
 
 #include "cyd_display.h"
+#include "cyd_ble.h"
 #include "cyd_plugin.h"
 #include "cyd_sd.h"
 #include "rdr_dsp.h"
@@ -87,6 +88,7 @@ typedef struct {
     event_t ev[NEV];
     int nev, evi;
     int64_t last_heard_ms[RDR_MAX_RADARS]; /* per scan slot, for "again" events */
+    bool hit_sent[RDR_MAX_RADARS];         /* sent to the phone since then */
     rdr_snap_t snap;
     int64_t iq_ms, sum_ms; /* last raw pulse / summary written to the card */
     /* stats */
@@ -168,6 +170,18 @@ static void radar_stop(void) {
 
 /* ---------- events ---------- */
 
+/* A hit for the phone (docs/ble-gps-protocol.md): only once the pulse
+ * interval is measured, so Wi-Fi fragments that look like pulses ("?") stay
+ * off the map. */
+static void radar_hit(const rdr_radar_t *r) {
+    int db = level_db(r, false);
+    uint32_t mhz = ((uint32_t)r->freq_khz + 500) / 1000, w = r->width_ns / 10, pri = r->pri_ns / 1000;
+    ble_hit_t h = {.source = HIT_SRC_RADAR | (st->sim ? HIT_SIM : 0), .cls = HIT_RADAR, .mhz = (uint16_t)mhz,
+                   .level_db = (int8_t)(db > 127 ? 127 : db), .detail1 = (uint16_t)(w > 65535 ? 65535 : w),
+                   .detail2 = (uint16_t)(pri > 65535 ? 0 : pri)};
+    ble_hit(&h);
+}
+
 static void add_event(const rdr_radar_t *r, bool again) {
     event_t *e = &st->ev[st->evi];
     st->evi = (st->evi + 1) % NEV;
@@ -182,10 +196,13 @@ static void add_event(const rdr_radar_t *r, bool again) {
     snprintf(line, sizeof(line), "%lld,%.3f,%.2f,%d,%u,%d,%s%s", (long long)(e->ms / 1000), r->freq_khz / 1000.0,
              r->width_ns / 1000.0, (int)r->chirp_khz, (unsigned)(r->pri_ns / 1000), e->db, again ? "again" : "new",
              st->sim ? ",sim" : "");
-    ESP_LOGI(TAG, "event %s", line);
-    ui_log_append("radar_events.csv", line);
+    char pos[64], full[176];
+    ble_pos_csv(pos, sizeof(pos));
+    snprintf(full, sizeof(full), "%s,%s", line, pos); /* position after the sim flag: utc,lat,lon,acc_m */
+    ESP_LOGI(TAG, "event %s", full);
+    ui_log_append("radar_events.csv", full);
     lcd_wait_idle();
-    sd_append_line("radar", "radar_log.csv", line);
+    sd_append_line("radar", "radar_log.csv", full);
 }
 
 /* ---------- evidence on the SD card ----------
@@ -304,10 +321,14 @@ static void radar_process(const uint32_t *w, const plug_capture_t *c, int64_t t_
             for (int k = 0; k < RDR_MAX_RADARS; k++) {
                 const rdr_radar_t *r = &st->scan.r[k];
                 if (!radar_like(r) || r->last_ps < t0_ps) continue;
-                if (st->last_heard_ms[k] == 0)
-                    add_event(r, false);
-                else if (t - st->last_heard_ms[k] > 60000)
-                    add_event(r, true);
+                if (st->last_heard_ms[k] == 0 || t - st->last_heard_ms[k] > 60000) {
+                    add_event(r, st->last_heard_ms[k] != 0);
+                    st->hit_sent[k] = false;
+                }
+                if (!st->hit_sent[k] && r->pri_ns) {
+                    radar_hit(r);
+                    st->hit_sent[k] = true;
+                }
                 st->last_heard_ms[k] = t;
             }
         }
@@ -645,6 +666,7 @@ static void radar_tap(int id, int x, int y) {
             rdr_track_init(&st->scan);
             memset(st->col_ms, 0, sizeof(st->col_ms));
             memset(st->last_heard_ms, 0, sizeof(st->last_heard_ms));
+            memset(st->hit_sent, 0, sizeof(st->hit_sent));
             st->sweeps = 0;
             break;
         case 3: st->log_open = true; break;
