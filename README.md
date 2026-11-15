@@ -328,12 +328,14 @@ copy of the new files for browsing. How the pieces fit together is in
   rotation on the board. One outdoor run found no radar: every candidate was
   Wi-Fi (channels 48 and 156), which tightened the pulse checks. A real radar
   has not been seen yet.
-* **Phone link** (2026-11-15): with the Android app on a Galaxy S24+ and
-  FPV SIM on, the phone connects 80–470 ms into a link window, writes its
-  position about 0.8 s later, and each hit arrives with the board's
-  position in a window of about 1 s; the FPV test transmitter keeps its
-  100 % PAL lock between windows. RADAR hits use the same path but were not
-  seen through to the phone yet.
+* **Phone link** (2026-11-15): with the Android app on a Galaxy S24+, the
+  phone connects 80–470 ms into a link window and writes its position about
+  0.7 s later; windows take about 1 s. With SIM on, the FPV R1 hit and the
+  5615 MHz test radar (once its pulse interval was measured) reached the
+  phone with the board's position, and the FPV test transmitter kept its
+  100 % PAL lock between windows. After the internal-heap fix, 22 windows out
+  of 22 worked (about a third failed before). Real transmitters and radars
+  have not been through this path yet.
 * The SD card on the development unit doesn't mount (probably exFAT); the
   evidence log in flash and USB screenshots work without it.
 * The band sweep and the 80 MHz display clock still need a check on

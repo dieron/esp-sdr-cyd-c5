@@ -127,7 +127,8 @@ install a build from another PC, uninstall the old one first.
   operation while its own stack is busy, for example with the system's
   discovery right after connecting; the app retries every 50 ms for up to
   0.5 s. A CCCD write the board rejects is retried once, and a rejected FIX
-  up to 3 times.
+  up to 3 times. (Firmware before the 0.4.0 heap fix rejected them with
+  status 17 in about a third of the windows; now that is rare.)
 * FIX every 5 s while connected, until the board sends STREAM (N s, 0 = stop);
   an extra FIX on FIX_NOW and when the phone gets its first position. Without
   a position the FIX carries only the time (bit 0 clear). Mock locations set
