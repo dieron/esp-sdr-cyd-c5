@@ -9,6 +9,10 @@
     python cyd_usb.py COM12 info                   firmware version, plugin, frequency
     python cyd_usb.py COM12 log [outdir]           copy the evidence log (kept in flash) into files
     python cyd_usb.py COM12 logclear               empty the evidence log
+    python cyd_usb.py COM12 ident <mhz> [save]     identify a signal as FPV VIDEO does
+    python cyd_usb.py COM12 iq <mhz> [20|80] [count] [outdir]
+        raw captures (20 or 80 MS/s) saved as SigMF in outdir (default "iq"),
+        for tools/fpv_iq_report.py: snapshots without an SD card
     python cyd_usb.py COM12 monitor [--shots DIR] [--commands FILE]
         print the log; save every screenshot (BOOT key held 1 s, or a "shot"
         command) as PNG in DIR; send each line appended to FILE as a command.
@@ -18,6 +22,7 @@ can't show up as a drive; these commands are the way to reach it without
 taking the card out. Needs pyserial (pip install pyserial).
 """
 import argparse
+import json
 import os
 import re
 import struct
@@ -148,6 +153,62 @@ def cmd_get(b, path, out):
     return 1
 
 
+def cmd_iq(b, mhz, rate, count, out):
+    """Captures at mhz to out/usb_<mhz>_<rate>M_<time>_<i>.sigmf-* (ci16_le)."""
+    os.makedirs(out, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for k in range(count):
+        b.send(f"iq {mhz} {rate}")
+        head, words = None, []
+        for t in b.lines(5):
+            m = re.search(r"CYD-IQ BEGIN (\d+) (\d+) (\d+) (\d+) (\d+)", t)
+            if m:
+                head, words = [int(v) for v in m.groups()], []
+            elif t.startswith("CYD-ERR"):
+                print(t, file=sys.stderr)
+                return 1
+            elif t == "CYD-IQ END" and head:
+                for t in b.lines(1):  # the board's OFDM verdict on these samples (20 MS/s)
+                    if t.startswith("CYD-INFO ofdm"):
+                        print(t)
+                        break
+                break
+            elif t.startswith("CYD-IQ ") and head:
+                _, at, hx = t.split()
+                if int(at) != len(words):
+                    print(f"lost data at word {len(words)}", file=sys.stderr)
+                    return 1
+                words += [int(hx[i:i + 8], 16) for i in range(0, len(hx), 8)]
+        else:
+            print("no capture received", file=sys.stderr)
+            return 1
+        f_mhz, fs, filt, n, utc = head
+        if len(words) != n:
+            print(f"got {len(words)} of {n} samples", file=sys.stderr)
+            return 1
+        data = bytearray()
+        for w in words:  # bits 0-9 I, bits 10-19 -Q, signed 10-bit (as fpv_ident.c writes them)
+            i, q = w & 0x3FF, (w >> 10) & 0x3FF
+            i, q = i - 1024 if i & 512 else i, q - 1024 if q & 512 else q
+            data += struct.pack("<hh", i, -q)
+        name = os.path.join(out, f"usb_{f_mhz}_{fs // 1000000}M_{stamp}_{k + 1}")
+        with open(name + ".sigmf-data", "wb") as f:
+            f.write(data)
+        cap = {"core:sample_start": 0, "core:frequency": f_mhz * 1e6}
+        if utc > 1600000000:
+            cap["core:datetime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(utc))
+        meta = {"global": {"core:datatype": "ci16_le", "core:sample_rate": fs, "core:version": "1.0.0",
+                           "core:hw": "ESP32-C5 Wi-Fi receiver (ESP-SDR), NM-CYD-C5",
+                           "core:description": f"USB capture {f_mhz} MHz, {fs // 1000000} MS/s"
+                                               + (f", {filt} MHz filter" if filt else ", no filter"),
+                           "espsdr:filter_mhz": filt},
+                "captures": [cap], "annotations": []}
+        with open(name + ".sigmf-meta", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=1)
+        print("saved", name + ".sigmf-data", flush=True)
+    return 0
+
+
 def cmd_monitor(b, shots, commands):
     sc = ShotCollector()
     pos = os.path.getsize(commands) if commands and os.path.exists(commands) else 0
@@ -177,7 +238,8 @@ def cmd_monitor(b, shots, commands):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port")
-    ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "monitor"])
+    ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "ident", "iq",
+                                           "monitor"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--shots", help="monitor: directory for screenshots")
     ap.add_argument("--commands", help="monitor: file whose new lines are sent as commands")
@@ -233,6 +295,22 @@ def main():
                     continue
                 files.setdefault(name, []).append(line)
         print("no complete log received", file=sys.stderr)
+        return 1
+    if a.command == "iq":
+        if not a.args:
+            ap.error("iq needs a frequency in MHz")
+        rate = int(a.args[1]) if len(a.args) > 1 else 20
+        count = int(a.args[2]) if len(a.args) > 2 else 1
+        return cmd_iq(b, int(a.args[0]), rate, count, a.args[3] if len(a.args) > 3 else "iq")
+    if a.command == "ident":
+        if not a.args:
+            ap.error("ident needs a frequency in MHz")
+        b.send("ident " + " ".join(a.args[:2]))
+        for t in b.lines(8):
+            if t.startswith("CYD-"):
+                print(t)
+                if t.startswith(("CYD-IDENT", "CYD-ERR")):
+                    return 0 if t.startswith("CYD-IDENT") else 1
         return 1
     if a.command == "logclear":
         b.send("logclear")

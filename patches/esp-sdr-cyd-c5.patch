@@ -51,10 +51,10 @@ index bb82010..fac4d8f 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..492dae7
+index 0000000..b97561d
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2554 @@
+@@ -0,0 +1,2608 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -1938,6 +1938,8 @@ index 0000000..492dae7
 + *   get <path>   send a file from the SD card (hex lines, CRC-32 at the end)
 + *   tap <x> <y>  tap the screen there
 + *   info         version, plugin, frequency
++ *   ident <mhz> [save]  identify a signal as the FPV plugin does
++ *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
 + *
 + * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
 + * card cannot appear as a USB drive; this is the way to get files off it. The
@@ -2215,6 +2217,55 @@ index 0000000..492dae7
 +    }
 +}
 +
++/* USB "iq <mhz> [20|80]": one raw capture to the PC (CYD-IQ lines of 64 words,
++ * 8 hex digits each, as the receiver gives them), for tools/cyd_usb.py to save
++ * as SigMF: snapshots without an SD card. 20 MS/s uses the 24 MHz filter as
++ * the identification does, 80 MS/s none. */
++static void usb_iq(unsigned mhz, unsigned rate_ms) {
++    if (ble_link_open_now()) {
++        printf("CYD-ERR busy (phone link window)\n");
++        return;
++    }
++    bool wide = rate_ms == 80;
++    unsigned old = app->tuned_mhz;
++    lcd_wait_idle();
++    if (!sdr_tune(mhz)) {
++        printf("CYD-ERR cannot tune %u\n", mhz);
++        return;
++    }
++    sdr_bandwidth(wide ? 0 : 24);
++    const uint32_t *s = NULL;
++    uint32_t us = 0;
++    lcd_wait_idle();
++    if (sdr_capture(SAMPLES, wide ? SDR_RATE_80M : SDR_RATE_20M, &s, &us) != SDR_OK) {
++        printf("CYD-ERR capture failed\n");
++    } else {
++        printf("\nCYD-IQ BEGIN %u %u %u %u %lu\n", mhz, wide ? 80000000u : 20000000u, wide ? 0u : 24u,
++               (unsigned)SAMPLES, (unsigned long)gps_utc_now());
++        char hex[64 * 8 + 1];
++        for (unsigned i = 0; i < SAMPLES; i += 64) {
++            unsigned k = SAMPLES - i < 64 ? SAMPLES - i : 64;
++            for (unsigned j = 0; j < k; j++) snprintf(hex + 8 * j, 9, "%08lx", (unsigned long)s[i + j]);
++            printf("CYD-IQ %u %s\n", i, hex);
++        }
++        printf("CYD-IQ END\n");
++        if (!wide) { /* the board's own verdict on the same samples, to compare with the PC's */
++            fpv_ident_t t = {0};
++            fpv_ofdm_scan(s, SAMPLES, 20000000, sdr_scratch(), &t);
++            printf("CYD-INFO ofdm: symbol %lu ns corr %u median %u\n", (unsigned long)t.tu_ns, t.cp_x1000,
++                   t.base_x1000);
++        }
++    }
++    sdr_release();
++    if (app->plugin) {
++        app->tuned_mhz = mhz;
++        app->plug_bw = 0;
++    } else {
++        sdr_tune(old);
++        apply_bandwidth();
++    }
++}
++
 +static void usb_command(char *line) {
 +    char *cmd = strtok(line, " \t\r");
 +    if (!cmd) return;
@@ -2258,6 +2309,8 @@ index 0000000..492dae7
 +        printf("CYD-OK fixnow\n");
 +    } else if (!strcmp(cmd, "ident") && a1) {
 +        usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
++    } else if (!strcmp(cmd, "iq") && a1) {
++        usb_iq((unsigned)atoi(a1), a2 ? (unsigned)atoi(a2) : 20);
 +    } else if (!strcmp(cmd, "hittest")) {
 +        ble_hit_t h = {.source = HIT_SRC_FPV, .cls = HIT_PAL, .mhz = 5658, .band = 'R', .chan = 1,
 +                       .level_db = 30, .detail1 = 99};
@@ -2265,7 +2318,8 @@ index 0000000..492dae7
 +        printf("CYD-OK hittest\n");
 +    } else {
 +        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
-+               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save]\n");
++               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
++               " iq <mhz> [20|80]\n");
 +    }
 +    fflush(stdout);
 +}
@@ -4714,10 +4768,10 @@ index 0000000..227a927
 +int fpv_sim_pixel(int r, int rows, int x);
 diff --git a/main/cyd/fpv_ident.c b/main/cyd/fpv_ident.c
 new file mode 100644
-index 0000000..22da964
+index 0000000..82e5296
 --- /dev/null
 +++ b/main/cyd/fpv_ident.c
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,537 @@
 +/* Identify "DIGITAL?" channels: OFDM cyclic prefix, occupied bandwidth and a
 + * Wi-Fi listen; raw snapshots to the SD card as SigMF. See fpv_ident.h. */
 +#include "fpv_ident.h"
@@ -4768,7 +4822,7 @@ index 0000000..22da964
 +    const int16_t *p = x, *q = x + 2 * lag;
 +    unsigned left = m - lag;
 +    while (left) {
-+        unsigned k = left < 1024 ? left : 1024; /* int32 cannot overflow within 1024 terms */
++        unsigned k = left < 128 ? left : 128; /* |x| <= 4095: int32 cannot overflow within 128 terms */
 +        int32_t r32 = 0, i32 = 0;
 +        for (unsigned i = 0; i < k; i++) {
 +            int a = p[0], b = p[1], c = q[0], d = q[1];
@@ -4794,6 +4848,10 @@ index 0000000..22da964
 +    int16_t *x = scratch;
 +    uint16_t *r = (uint16_t *)(x + 2 * m); /* r[lag], 0..LAG_MAX */
 +    uint16_t *tmp = r + LAG_MAX + 1;
++    /* sums of DEC samples, not averages: on a quiet channel the samples are only
++     * a few counts, and an integer average and DC offset would leave up to a
++     * count of DC, which correlates at every lag (measured: median 0.1-0.25
++     * instead of 0.02) */
 +    int32_t si = 0, sq = 0;
 +    for (unsigned i = 0; i < m; i++) {
 +        int a = 0, b = 0;
@@ -4801,17 +4859,21 @@ index 0000000..22da964
 +            a += w_i(w[i * DEC + k]);
 +            b += w_q(w[i * DEC + k]);
 +        }
-+        x[2 * i] = (int16_t)(a / DEC);
-+        x[2 * i + 1] = (int16_t)(b / DEC);
-+        si += x[2 * i];
-+        sq += x[2 * i + 1];
++        x[2 * i] = (int16_t)a;
++        x[2 * i + 1] = (int16_t)b;
++        si += a;
++        sq += b;
 +    }
-+    int mi = si / (int)m, mq = sq / (int)m; /* the receiver's DC offset */
++    /* the receiver's DC offset, rounded, in units of one sum */
++    int mi = (int)lroundf((float)si / (float)m), mq = (int)lroundf((float)sq / (float)m);
 +    int64_t e = 0;
 +    for (unsigned i = 0; i < m; i++) {
-+        x[2 * i] = (int16_t)(x[2 * i] - mi);
-+        x[2 * i + 1] = (int16_t)(x[2 * i + 1] - mq);
-+        e += x[2 * i] * x[2 * i] + x[2 * i + 1] * x[2 * i + 1];
++        int a = x[2 * i] - mi, b = x[2 * i + 1] - mq;
++        a = a > 4095 ? 4095 : a < -4095 ? -4095 : a;
++        b = b > 4095 ? 4095 : b < -4095 ? -4095 : b;
++        x[2 * i] = (int16_t)a;
++        x[2 * i + 1] = (int16_t)b;
++        e += a * a + b * b;
 +    }
 +    if (!e) return;
 +    unsigned lmax = m / 3 < LAG_MAX ? m / 3 : LAG_MAX;
@@ -4835,9 +4897,17 @@ index 0000000..22da964
 +    ESP_LOGI(TAG, "ofdm: coarse peak %u ns r %u/10000, median %u", coarse_ns, best, med);
 +    if (!bl || best < 300 || best < 4 * med || best < med + 200) return;
 +    /* OFDM correlates at one lag only; a periodic signal (an FM carrier with
-+     * line-rate modulation) also at multiples of its period */
++     * line-rate modulation) also at multiples of its period. Not checked at the
++     * known symbol lengths: a short Wi-Fi frame is mostly preamble, whose 0.8 us
++     * training repeats make 1.6 us correlate half as much as 3.2 us (measured) */
++    static const uint32_t known_ns[] = {3200, 6400, 12800, 66667};
++    bool known = false;
++    for (unsigned i = 0; i < sizeof(known_ns) / sizeof(known_ns[0]); i++) {
++        unsigned tol = known_ns[i] / 33 > DEC * 1000000000u / fs_hz ? known_ns[i] / 33 : DEC * 1000000000u / fs_hz;
++        if (coarse_ns + tol >= known_ns[i] && coarse_ns <= known_ns[i] + tol) known = true;
++    }
 +    static const uint8_t mul[] = {2, 3}; /* lag / 2, lag / 3 and lag * 2 */
-+    for (unsigned i = 0; i < sizeof(mul); i++) {
++    for (unsigned i = 0; !known && i < sizeof(mul); i++) {
 +        unsigned ls[2] = {bl / mul[i], mul[i] == 2 ? bl * 2 : 0};
 +        for (unsigned j = 0; j < 2; j++) {
 +            unsigned L = ls[j];
@@ -4861,8 +4931,9 @@ index 0000000..22da964
 +        if (cnt > 8192) cnt = 8192;
 +        int64_t cr = 0, cim = 0, en = 0;
 +        for (unsigned i = 0; i < cnt; i++) {
-+            int a = w_i(w[i]) - mi, b = w_q(w[i]) - mq;
-+            int c = w_i(w[i + Lf]) - mi, d = w_q(w[i + Lf]) - mq;
++            /* DEC times the samples, to take off the same DC offset */
++            int a = DEC * w_i(w[i]) - mi, b = DEC * w_q(w[i]) - mq;
++            int c = DEC * w_i(w[i + Lf]) - mi, d = DEC * w_q(w[i + Lf]) - mq;
 +            cr += a * c + b * d;
 +            cim += b * c - a * d;
 +            en += a * a + b * b;
@@ -4875,7 +4946,8 @@ index 0000000..22da964
 +            blf = (unsigned)Lf;
 +        }
 +    }
-+    if (!blf) return;
++    /* a best lag at the edge of the window: no real peak there (noise) */
++    if (!blf || blf == bl * DEC - REFINE || blf == bl * DEC + REFINE) return;
 +    out->tu_ns = (uint32_t)((uint64_t)blf * 1000000000ull / fs_hz);
 +    out->cp_x1000 = (uint16_t)(bestf * 1000);
 +}
@@ -4967,8 +5039,11 @@ index 0000000..22da964
 +    if (type == WIFI_PKT_MGMT && ftype == 0 && sub == 8) { /* beacon */
 +        s->beacons++;
 +        if (rssi >= FPV_WIFI_STRONG_DBM) s->strong_beacons++;
-+        /* 24 header + 8 timestamp + 2 interval + 2 capabilities, then the SSID element */
-+        if (len >= 38 && f[36] == 0 && f[37] <= 32 && 38u + f[37] <= len && rssi > s->beacon_rssi) {
++        /* 24 header + 8 timestamp + 2 interval + 2 capabilities, then the SSID element; the
++         * strongest named one (mesh routers also beacon a hidden backhaul network, often
++         * louder: empty or all-zero SSID) */
++        if (len >= 38 && f[36] == 0 && f[37] && f[37] <= 32 && f[38] && 38u + f[37] <= len &&
++            rssi > s->beacon_rssi) {
 +            s->beacon_rssi = (int8_t)rssi;
 +            memcpy(s->ssid, f + 38, f[37]);
 +            s->ssid[f[37]] = 0;
@@ -5044,8 +5119,13 @@ index 0000000..22da964
 +                : sn->strong >= 5         ? FPV_WIFI_DATA
 +                : sn->frames              ? FPV_WIFI_WEAK
 +                                          : FPV_WIFI_NONE;
-+    ESP_LOGI(TAG, "wifi: %u MHz ch %u%s%u: %u frames (%u strong), %u beacons, %u wfb, best %d dBm, ssid '%s'", mhz,
-+             ch[0], nch > 1 ? "+" : "", nch > 1 ? ch[1] : 0, sn->frames, sn->strong, sn->beacons, sn->wfb,
++    char chs[12];
++    if (nch > 1)
++        snprintf(chs, sizeof(chs), "%u+%u", ch[0], ch[1]);
++    else
++        snprintf(chs, sizeof(chs), "%u", ch[0]);
++    ESP_LOGI(TAG, "wifi: %u MHz ch %s: %u frames (%u strong), %u beacons, %u wfb, best %d dBm, ssid '%s'", mhz, chs,
++             sn->frames, sn->strong, sn->beacons, sn->wfb,
 +             sn->frames ? sn->rssi : 0, sn->ssid);
 +}
 +
@@ -5317,10 +5397,10 @@ index 0000000..198c35b
 +bool fpv_iq_ready(void);
 diff --git a/main/cyd/plug_fpv.c b/main/cyd/plug_fpv.c
 new file mode 100644
-index 0000000..728eaee
+index 0000000..c83feea
 --- /dev/null
 +++ b/main/cyd/plug_fpv.c
-@@ -0,0 +1,1125 @@
+@@ -0,0 +1,1130 @@
 +/* FPV VIDEO: find analog 5.8 GHz video transmitters, tell PAL from NTSC and
 + * rebuild their picture.
 + *
@@ -5834,6 +5914,11 @@ index 0000000..728eaee
 +            chres_t *e = &st->res[r][k];
 +            /* a video channel needs two misses in a row to lose the label */
 +            if (e->cls == CL_VIDEO && cls != CL_VIDEO && ++e->fails < 2) continue;
++            /* an identified cell keeps its label through quiet passes while the identification
++             * is fresh: Wi-Fi is bursty, and the label is what opens its details */
++            if ((e->cls == CL_WIFI || (e->cls == CL_DIGITAL && e->ident_ms)) && (cls == CL_QUIET || cls == CL_NONE) &&
++                ui_now_ms() - e->ident_ms < IDENT_EVERY_MS)
++                continue;
 +            e->fails = 0;
 +            if (e->level_q4 < st->floor_q4 + CAND_DB * 4 && cls != CL_VIDEO) cls = CL_QUIET;
 +            /* above the tested range the receiver itself makes noise: only trust video sync there */
@@ -6190,7 +6275,7 @@ index 0000000..728eaee
 +            g = "OPENIPC DIGITAL FPV VIDEO";
 +        else if (id->wifi == FPV_WIFI_NET || id->wifi == FPV_WIFI_DATA)
 +            g = "WI-FI TRAFFIC, NOT FPV VIDEO";
-+        else if (id->tu_ns > 3100 && id->tu_ns < 3300)
++        else if (id->tu_ns >= 3000 && id->tu_ns <= 3450) /* weak frames refine to 3.0-3.4 us (measured) */
 +            g = "WI-FI-LIKE OFDM, NO FRAMES DECODED";
 +        else if (id->tu_ns)
 +            g = "NON-WI-FI OFDM LINK (DIGITAL)";

@@ -48,7 +48,7 @@ static float corr_at(const int16_t *x, unsigned m, unsigned lag, float energy) {
     const int16_t *p = x, *q = x + 2 * lag;
     unsigned left = m - lag;
     while (left) {
-        unsigned k = left < 1024 ? left : 1024; /* int32 cannot overflow within 1024 terms */
+        unsigned k = left < 128 ? left : 128; /* |x| <= 4095: int32 cannot overflow within 128 terms */
         int32_t r32 = 0, i32 = 0;
         for (unsigned i = 0; i < k; i++) {
             int a = p[0], b = p[1], c = q[0], d = q[1];
@@ -74,6 +74,10 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
     int16_t *x = scratch;
     uint16_t *r = (uint16_t *)(x + 2 * m); /* r[lag], 0..LAG_MAX */
     uint16_t *tmp = r + LAG_MAX + 1;
+    /* sums of DEC samples, not averages: on a quiet channel the samples are only
+     * a few counts, and an integer average and DC offset would leave up to a
+     * count of DC, which correlates at every lag (measured: median 0.1-0.25
+     * instead of 0.02) */
     int32_t si = 0, sq = 0;
     for (unsigned i = 0; i < m; i++) {
         int a = 0, b = 0;
@@ -81,17 +85,21 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
             a += w_i(w[i * DEC + k]);
             b += w_q(w[i * DEC + k]);
         }
-        x[2 * i] = (int16_t)(a / DEC);
-        x[2 * i + 1] = (int16_t)(b / DEC);
-        si += x[2 * i];
-        sq += x[2 * i + 1];
+        x[2 * i] = (int16_t)a;
+        x[2 * i + 1] = (int16_t)b;
+        si += a;
+        sq += b;
     }
-    int mi = si / (int)m, mq = sq / (int)m; /* the receiver's DC offset */
+    /* the receiver's DC offset, rounded, in units of one sum */
+    int mi = (int)lroundf((float)si / (float)m), mq = (int)lroundf((float)sq / (float)m);
     int64_t e = 0;
     for (unsigned i = 0; i < m; i++) {
-        x[2 * i] = (int16_t)(x[2 * i] - mi);
-        x[2 * i + 1] = (int16_t)(x[2 * i + 1] - mq);
-        e += x[2 * i] * x[2 * i] + x[2 * i + 1] * x[2 * i + 1];
+        int a = x[2 * i] - mi, b = x[2 * i + 1] - mq;
+        a = a > 4095 ? 4095 : a < -4095 ? -4095 : a;
+        b = b > 4095 ? 4095 : b < -4095 ? -4095 : b;
+        x[2 * i] = (int16_t)a;
+        x[2 * i + 1] = (int16_t)b;
+        e += a * a + b * b;
     }
     if (!e) return;
     unsigned lmax = m / 3 < LAG_MAX ? m / 3 : LAG_MAX;
@@ -115,9 +123,17 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
     ESP_LOGI(TAG, "ofdm: coarse peak %u ns r %u/10000, median %u", coarse_ns, best, med);
     if (!bl || best < 300 || best < 4 * med || best < med + 200) return;
     /* OFDM correlates at one lag only; a periodic signal (an FM carrier with
-     * line-rate modulation) also at multiples of its period */
+     * line-rate modulation) also at multiples of its period. Not checked at the
+     * known symbol lengths: a short Wi-Fi frame is mostly preamble, whose 0.8 us
+     * training repeats make 1.6 us correlate half as much as 3.2 us (measured) */
+    static const uint32_t known_ns[] = {3200, 6400, 12800, 66667};
+    bool known = false;
+    for (unsigned i = 0; i < sizeof(known_ns) / sizeof(known_ns[0]); i++) {
+        unsigned tol = known_ns[i] / 33 > DEC * 1000000000u / fs_hz ? known_ns[i] / 33 : DEC * 1000000000u / fs_hz;
+        if (coarse_ns + tol >= known_ns[i] && coarse_ns <= known_ns[i] + tol) known = true;
+    }
     static const uint8_t mul[] = {2, 3}; /* lag / 2, lag / 3 and lag * 2 */
-    for (unsigned i = 0; i < sizeof(mul); i++) {
+    for (unsigned i = 0; !known && i < sizeof(mul); i++) {
         unsigned ls[2] = {bl / mul[i], mul[i] == 2 ? bl * 2 : 0};
         for (unsigned j = 0; j < 2; j++) {
             unsigned L = ls[j];
@@ -141,8 +157,9 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
         if (cnt > 8192) cnt = 8192;
         int64_t cr = 0, cim = 0, en = 0;
         for (unsigned i = 0; i < cnt; i++) {
-            int a = w_i(w[i]) - mi, b = w_q(w[i]) - mq;
-            int c = w_i(w[i + Lf]) - mi, d = w_q(w[i + Lf]) - mq;
+            /* DEC times the samples, to take off the same DC offset */
+            int a = DEC * w_i(w[i]) - mi, b = DEC * w_q(w[i]) - mq;
+            int c = DEC * w_i(w[i + Lf]) - mi, d = DEC * w_q(w[i + Lf]) - mq;
             cr += a * c + b * d;
             cim += b * c - a * d;
             en += a * a + b * b;
@@ -155,7 +172,8 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
             blf = (unsigned)Lf;
         }
     }
-    if (!blf) return;
+    /* a best lag at the edge of the window: no real peak there (noise) */
+    if (!blf || blf == bl * DEC - REFINE || blf == bl * DEC + REFINE) return;
     out->tu_ns = (uint32_t)((uint64_t)blf * 1000000000ull / fs_hz);
     out->cp_x1000 = (uint16_t)(bestf * 1000);
 }
@@ -247,8 +265,11 @@ static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     if (type == WIFI_PKT_MGMT && ftype == 0 && sub == 8) { /* beacon */
         s->beacons++;
         if (rssi >= FPV_WIFI_STRONG_DBM) s->strong_beacons++;
-        /* 24 header + 8 timestamp + 2 interval + 2 capabilities, then the SSID element */
-        if (len >= 38 && f[36] == 0 && f[37] <= 32 && 38u + f[37] <= len && rssi > s->beacon_rssi) {
+        /* 24 header + 8 timestamp + 2 interval + 2 capabilities, then the SSID element; the
+         * strongest named one (mesh routers also beacon a hidden backhaul network, often
+         * louder: empty or all-zero SSID) */
+        if (len >= 38 && f[36] == 0 && f[37] && f[37] <= 32 && f[38] && 38u + f[37] <= len &&
+            rssi > s->beacon_rssi) {
             s->beacon_rssi = (int8_t)rssi;
             memcpy(s->ssid, f + 38, f[37]);
             s->ssid[f[37]] = 0;
@@ -324,8 +345,13 @@ void fpv_wifi_listen(unsigned mhz, unsigned dwell_ms, fpv_ident_t *out) {
                 : sn->strong >= 5         ? FPV_WIFI_DATA
                 : sn->frames              ? FPV_WIFI_WEAK
                                           : FPV_WIFI_NONE;
-    ESP_LOGI(TAG, "wifi: %u MHz ch %u%s%u: %u frames (%u strong), %u beacons, %u wfb, best %d dBm, ssid '%s'", mhz,
-             ch[0], nch > 1 ? "+" : "", nch > 1 ? ch[1] : 0, sn->frames, sn->strong, sn->beacons, sn->wfb,
+    char chs[12];
+    if (nch > 1)
+        snprintf(chs, sizeof(chs), "%u+%u", ch[0], ch[1]);
+    else
+        snprintf(chs, sizeof(chs), "%u", ch[0]);
+    ESP_LOGI(TAG, "wifi: %u MHz ch %s: %u frames (%u strong), %u beacons, %u wfb, best %d dBm, ssid '%s'", mhz, chs,
+             sn->frames, sn->strong, sn->beacons, sn->wfb,
              sn->frames ? sn->rssi : 0, sn->ssid);
 }
 

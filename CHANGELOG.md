@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (2026-11-15, not yet tested on the board)
+## 0.5.0 (2026-11-15)
 
 * **FPV VIDEO identifies DIGITAL? cells** (`fpv_ident.c`, docs/fpv-video.md):
   an OFDM cyclic-prefix test on three 20 MS/s snapshots (symbol length: 3.2 µs
@@ -16,7 +16,14 @@
   (`iq/`, ci16_le, with time, position and verdict) when a FAT32 card is in;
   `tools/fpv_iq_report.py` turns a folder of them into an HTML report and
   self-tests the checks on synthetic signals. Works the same without a card.
-* USB command `ident <mhz> [save]`.
+* USB commands `ident <mhz> [save]` and `iq <mhz> [20|80]` (raw captures to
+  the PC; `cyd_usb.py COM12 iq` saves them as SigMF, no card needed).
+* Tested on the board (docs/fpv-video.md): the Wi-Fi listen works between SDR
+  captures. Fixed after the first run: the OFDM test's integer DC removal
+  left a correlation floor of 0.1-0.25 on quiet channels; short Wi-Fi frames
+  were rejected as periodic (their preamble correlates at half the lag); the
+  network name was taken from a louder hidden mesh network; identified cells
+  lost their label on the next quiet pass.
 
 ## 0.4.0 (2026-11-15)
 

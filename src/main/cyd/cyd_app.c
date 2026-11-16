@@ -1881,6 +1881,8 @@ static void take_screenshot(void) {
  *   get <path>   send a file from the SD card (hex lines, CRC-32 at the end)
  *   tap <x> <y>  tap the screen there
  *   info         version, plugin, frequency
+ *   ident <mhz> [save]  identify a signal as the FPV plugin does
+ *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
  *
  * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
  * card cannot appear as a USB drive; this is the way to get files off it. The
@@ -2158,6 +2160,55 @@ static void usb_ident(unsigned mhz, bool save) {
     }
 }
 
+/* USB "iq <mhz> [20|80]": one raw capture to the PC (CYD-IQ lines of 64 words,
+ * 8 hex digits each, as the receiver gives them), for tools/cyd_usb.py to save
+ * as SigMF: snapshots without an SD card. 20 MS/s uses the 24 MHz filter as
+ * the identification does, 80 MS/s none. */
+static void usb_iq(unsigned mhz, unsigned rate_ms) {
+    if (ble_link_open_now()) {
+        printf("CYD-ERR busy (phone link window)\n");
+        return;
+    }
+    bool wide = rate_ms == 80;
+    unsigned old = app->tuned_mhz;
+    lcd_wait_idle();
+    if (!sdr_tune(mhz)) {
+        printf("CYD-ERR cannot tune %u\n", mhz);
+        return;
+    }
+    sdr_bandwidth(wide ? 0 : 24);
+    const uint32_t *s = NULL;
+    uint32_t us = 0;
+    lcd_wait_idle();
+    if (sdr_capture(SAMPLES, wide ? SDR_RATE_80M : SDR_RATE_20M, &s, &us) != SDR_OK) {
+        printf("CYD-ERR capture failed\n");
+    } else {
+        printf("\nCYD-IQ BEGIN %u %u %u %u %lu\n", mhz, wide ? 80000000u : 20000000u, wide ? 0u : 24u,
+               (unsigned)SAMPLES, (unsigned long)gps_utc_now());
+        char hex[64 * 8 + 1];
+        for (unsigned i = 0; i < SAMPLES; i += 64) {
+            unsigned k = SAMPLES - i < 64 ? SAMPLES - i : 64;
+            for (unsigned j = 0; j < k; j++) snprintf(hex + 8 * j, 9, "%08lx", (unsigned long)s[i + j]);
+            printf("CYD-IQ %u %s\n", i, hex);
+        }
+        printf("CYD-IQ END\n");
+        if (!wide) { /* the board's own verdict on the same samples, to compare with the PC's */
+            fpv_ident_t t = {0};
+            fpv_ofdm_scan(s, SAMPLES, 20000000, sdr_scratch(), &t);
+            printf("CYD-INFO ofdm: symbol %lu ns corr %u median %u\n", (unsigned long)t.tu_ns, t.cp_x1000,
+                   t.base_x1000);
+        }
+    }
+    sdr_release();
+    if (app->plugin) {
+        app->tuned_mhz = mhz;
+        app->plug_bw = 0;
+    } else {
+        sdr_tune(old);
+        apply_bandwidth();
+    }
+}
+
 static void usb_command(char *line) {
     char *cmd = strtok(line, " \t\r");
     if (!cmd) return;
@@ -2201,6 +2252,8 @@ static void usb_command(char *line) {
         printf("CYD-OK fixnow\n");
     } else if (!strcmp(cmd, "ident") && a1) {
         usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
+    } else if (!strcmp(cmd, "iq") && a1) {
+        usb_iq((unsigned)atoi(a1), a2 ? (unsigned)atoi(a2) : 20);
     } else if (!strcmp(cmd, "hittest")) {
         ble_hit_t h = {.source = HIT_SRC_FPV, .cls = HIT_PAL, .mhz = 5658, .band = 'R', .chan = 1,
                        .level_db = 30, .detail1 = 99};
@@ -2208,7 +2261,8 @@ static void usb_command(char *line) {
         printf("CYD-OK hittest\n");
     } else {
         printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
-               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save]\n");
+               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
+               " iq <mhz> [20|80]\n");
     }
     fflush(stdout);
 }

@@ -511,6 +511,11 @@ static void verify_process(const uint32_t *w, const plug_capture_t *c) {
             chres_t *e = &st->res[r][k];
             /* a video channel needs two misses in a row to lose the label */
             if (e->cls == CL_VIDEO && cls != CL_VIDEO && ++e->fails < 2) continue;
+            /* an identified cell keeps its label through quiet passes while the identification
+             * is fresh: Wi-Fi is bursty, and the label is what opens its details */
+            if ((e->cls == CL_WIFI || (e->cls == CL_DIGITAL && e->ident_ms)) && (cls == CL_QUIET || cls == CL_NONE) &&
+                ui_now_ms() - e->ident_ms < IDENT_EVERY_MS)
+                continue;
             e->fails = 0;
             if (e->level_q4 < st->floor_q4 + CAND_DB * 4 && cls != CL_VIDEO) cls = CL_QUIET;
             /* above the tested range the receiver itself makes noise: only trust video sync there */
@@ -867,7 +872,7 @@ static void build_info(void) {
             g = "OPENIPC DIGITAL FPV VIDEO";
         else if (id->wifi == FPV_WIFI_NET || id->wifi == FPV_WIFI_DATA)
             g = "WI-FI TRAFFIC, NOT FPV VIDEO";
-        else if (id->tu_ns > 3100 && id->tu_ns < 3300)
+        else if (id->tu_ns >= 3000 && id->tu_ns <= 3450) /* weak frames refine to 3.0-3.4 us (measured) */
             g = "WI-FI-LIKE OFDM, NO FRAMES DECODED";
         else if (id->tu_ns)
             g = "NON-WI-FI OFDM LINK (DIGITAL)";

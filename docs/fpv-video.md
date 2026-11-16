@@ -128,12 +128,17 @@ over the floor is identified before its hit is sent (`fpv_ident.c`):
 
 1. **OFDM test** on the verify snapshot and two more at 20 MS/s. OFDM symbols
    start with a copy of their own end (the cyclic prefix), so the signal
-   correlates with itself one useful-symbol length later. The board averages
-   4 samples (5 MS/s), computes |Σ x[n]·x*[n+L]| / energy for lags of 1.2 to
+   correlates with itself one useful-symbol length later. The board sums
+   4 samples (5 MS/s; sums, not averages, and the DC offset taken off
+   rounded: on a quiet channel the samples are a few counts and an integer
+   average left enough DC to correlate at every lag), computes |Σ x[n]·x*[n+L]| / energy for lags of 1.2 to
    205 µs, takes the strongest local peak and refines it at the full rate.
    It counts as OFDM when the peak is at least 0.03, four times the median and
    0.02 above it, and nothing correlates as strongly at half, a third or twice
-   the lag (a periodic signal does, OFDM does not). 3.2 µs is Wi-Fi
+   the lag (a periodic signal does, OFDM does not). That last check is skipped
+   at the known symbol lengths: a short Wi-Fi frame is mostly preamble, whose
+   0.8 µs training repeats make 1.6 µs correlate half as much as 3.2 µs. A
+   refined lag at the edge of its ±6-sample window counts as noise. 3.2 µs is Wi-Fi
    802.11a/n/ac (and OpenIPC), 12.8 µs Wi-Fi 6 data, 66.7 µs LTE-like
    numerology. About 0.15 s per snapshot. The best of the three is kept.
 2. **Bandwidth** from one 80 MS/s snapshot with the widest filter: 625 kHz
@@ -144,7 +149,8 @@ over the floor is identified before its hit is sent (`fpv_ident.c`):
 3. **Wi-Fi listen:** the SDR hands the radio back (`sdr_release()`), and the
    chip's own Wi-Fi receiver listens in promiscuous mode for 300 ms on each
    20 MHz Wi-Fi channel within 10 MHz of the cell (one or two). Beacons give
-   the network name; wfb-ng (OpenIPC) frames are data frames sent from the
+   the network name (the strongest named one: mesh routers also beacon a
+   hidden backhaul network, often louder); wfb-ng (OpenIPC) frames are data frames sent from the
    fixed address 57:42:… ("WB"). Verdicts: OpenIPC video (3+ wfb-ng frames),
    Wi-Fi network (a beacon at -80 dBm or stronger), Wi-Fi frames without
    beacons (5+ strong frames), only weak Wi-Fi, nothing heard, no Wi-Fi
@@ -153,7 +159,9 @@ over the floor is identified before its hit is sent (`fpv_ident.c`):
 A Wi-Fi network or strong Wi-Fi frames turn the cell into **WIFI** (blue, no
 hit). Other cells stay DIG (or **IPC** for OpenIPC) and their hit carries the
 result (`docs/ble-gps-protocol.md`, class 4). Cells within 8 MHz share one
-result; a cell is identified again after 60 s. The whole identification takes
+result; a cell is identified again after 60 s, and keeps its DIG/WIFI label
+through quiet passes until then (Wi-Fi is bursty, and the label is what opens
+the details). The whole identification takes
 about a second (four snapshots, the OFDM tests, 0.3-0.6 s of listening).
 Entering WATCH or CLEAR stops one in progress.
 
@@ -169,6 +177,9 @@ symbol ns, prefix correlation ×1000, median ×1000, files saved, `sim`.
 
 USB `ident <mhz> [save]` runs the same identification at any frequency (and
 saves the snapshots with `save`), for tests on a known Wi-Fi channel.
+`cyd_usb.py COM12 iq <mhz> [20|80] [count] [dir]` sends raw captures to the PC
+as SigMF instead (no card needed, under a second each) and prints the board's
+own OFDM verdict on the same samples.
 
 ### Snapshots on the SD card
 
@@ -196,4 +207,24 @@ and 12 dB SNR (3.2 µs found), LTE-like OFDM at 12 dB (66.65 µs found; at 3 dB
 its 7 % prefix is too weak for one snapshot, a known limit), noise and an FM
 carrier with line-rate modulation (no OFDM), and the 16.6 MHz width of Wi-Fi.
 
-Not yet tested on the board with real signals (written while it was away).
+### On the board (2026-11-15)
+
+* `ident` on the home router's channel (5220 MHz, 80 MHz wide): Wi-Fi network
+  at -38 dBm, 17-23 beacons and 30-90 frames in 300 ms, about 1.05 s per
+  identification. The Wi-Fi listen works between SDR captures. A quiet
+  channel (5300) gives "not Wi-Fi" with no frames; 5917 "no Wi-Fi channel".
+* Wi-Fi traffic (60 KB pings to the router): 3.2 µs found in 4 of 6 runs of
+  three snapshots, and in 4 of 8 single snapshots; snapshots with no frame in
+  their 0.8 ms find nothing, as they should. Strong frames clip (|I/Q| up to
+  712 of 512) without hiding the prefix correlation.
+* The board's OFDM result matches `fpv_iq_report.py` on the same samples
+  (USB `iq`): medians 0.016-0.040. The first version had median 0.1-0.25 on
+  quiet channels (integer DC, fixed) and threw short Wi-Fi frames away as
+  periodic (fixed); the board was flashed and retested after each fix.
+* Width: 51-53 MHz for the 80 MHz router (its frames are often 20 or 40 MHz
+  wide); 0 when the single 0.2 ms wide snapshot holds no frame.
+* FPV VIDEO scan: a DIGITAL? cell (B2, 5752 MHz) was identified as WIFI from a
+  neighbour's guest network at -78 dBm. The Wi-Fi in band A here is too weak
+  to reach 12 dB over the floor often, so the details panel has not been seen
+  with a real cell yet. Everything ran without an SD card (0 files); saving
+  to a card is untested.

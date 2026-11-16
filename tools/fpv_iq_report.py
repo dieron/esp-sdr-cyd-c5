@@ -64,9 +64,13 @@ def board_ofdm(x, fs):
         if r[i] >= r[i - 1] and r[i] >= r[i + 1] and r[i] > best:
             best, bl = r[i], lags[i]
     found = bl and best >= 0.03 and best >= 4 * med and best >= med + 0.02
-    # OFDM correlates at one lag only; a periodic signal also at multiples of its period
+    # OFDM correlates at one lag only; a periodic signal also at multiples of its period.
+    # Not checked at the known symbol lengths: a short Wi-Fi frame is mostly preamble,
+    # whose 0.8 us training repeats make 1.6 us correlate half as much as 3.2 us.
     rl = dict(zip(lags.tolist(), r.tolist()))
-    for L in (bl // 2, bl // 3, bl * 2):
+    coarse = bl * dec / fs * 1e6
+    known = any(abs(coarse - k) <= max(k / 33, dec / fs * 1e6) for k in (3.2, 6.4, 12.8, 66.667))
+    for L in () if known else (bl // 2, bl // 3, bl * 2):
         if found and L - 1 in rl and L + 1 in rl and max(rl[L - 1], rl[L], rl[L + 1]) * 2 >= best:
             found = False
     tu = None
@@ -82,7 +86,8 @@ def board_ofdm(x, fs):
             v = abs(np.vdot(b, a)) / np.sum(np.abs(a) ** 2)
             if v > bestf:
                 bestf, blf = v, lf
-        tu, cp = blf / fs * 1e6, bestf
+        if blf not in (bl * dec - 6, bl * dec + 6):  # at the window's edge: no real peak (noise)
+            tu, cp = blf / fs * 1e6, bestf
     return dict(tu_us=tu, cp=cp, median=med, lags_us=lags * dec / fs * 1e6, r=r)
 
 
@@ -200,7 +205,7 @@ def analyse_file(meta_path):
     if fs <= 20e6 + 1:
         o = board_ofdm(x, fs)
         if o["tu_us"]:
-            name = next((v for k, v in KNOWN_SYMBOLS_US.items() if abs(k - o["tu_us"]) < 0.03 * k), "unknown family")
+            name = next((v for k, v in KNOWN_SYMBOLS_US.items() if abs(k - o["tu_us"]) <= 0.07 * k), "unknown family")  # weak frames refine +-7%
             rows.append(("OFDM (cyclic prefix)", f"symbol {o['tu_us']:.2f} us, correlation {o['cp']:.3f} "
                                                  f"(median {o['median']:.3f}): {name}"))
         else:

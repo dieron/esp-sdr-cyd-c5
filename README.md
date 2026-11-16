@@ -199,6 +199,8 @@ python tools/cyd_usb.py COM12 logclear              empty it
 python tools/cyd_usb.py COM12 ls [dir]              list the SD card
 python tools/cyd_usb.py COM12 getdir screenshots    copy SD files
 python tools/cyd_usb.py COM12 tap 160 120           tap the screen
+python tools/cyd_usb.py COM12 ident 5745            identify a signal (as FPV VIDEO)
+python tools/cyd_usb.py COM12 iq 5745 20 4 iq       4 raw captures as SigMF (no card)
 python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT screenshots
 ```
 
@@ -349,10 +351,13 @@ copy of the new files for browsing. How the pieces fit together is in
   100 % PAL lock between windows. After the internal-heap fix, 22 windows out
   of 22 worked (about a third failed before). Real transmitters and radars
   have not been through this path yet.
-* **DIG identification** (0.5.0, 2026-11-15): the OFDM and bandwidth checks
-  pass on synthetic Wi-Fi, LTE-like, FM and noise signals
-  (`tools/fpv_iq_report.py --selftest`). Not yet run on the board: the Wi-Fi
-  listen between SDR captures and the SD snapshots are untested on hardware.
+* **DIG identification** (0.5.0, 2026-11-15): on the board the Wi-Fi listen
+  between SDR captures works (home router found at -38 dBm with its name),
+  the OFDM test finds Wi-Fi's 3.2 µs symbol in frames and matches the PC's
+  analysis of the same samples, and an FPV scan turned a DIGITAL? cell into
+  WIFI. Not yet seen: the details panel on a real cell (the band-A Wi-Fi here
+  is weak), a real digital FPV transmitter, and saving to an SD card
+  (docs/fpv-video.md).
 * The SD card on the development unit doesn't mount (probably exFAT); the
   evidence log in flash and USB screenshots work without it.
 * The band sweep and the 80 MHz display clock still need a check on
