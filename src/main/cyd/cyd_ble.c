@@ -434,6 +434,10 @@ void ble_status_text(char *buf, int n) {
         snprintf(buf, n, "NO PHONE");
 }
 
+uint16_t ble_boot_number(void) {
+    return boot_no;
+}
+
 void ble_stats(uint32_t *fixes, uint32_t *sent, uint32_t *queued, uint32_t *connects) {
     *fixes = n_fix;
     *sent = n_sent;

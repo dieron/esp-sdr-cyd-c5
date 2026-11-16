@@ -241,7 +241,27 @@ object HitClass {
             append("pulse width %.2f µs".format(d1 / 100.0))
             append(if (d2 == 0) ", PRI unknown" else ", PRI $d2 µs")
         }
+        DIGITAL -> digitalDetails(d1, d2)
         else -> null
+    }
+
+    /**
+     * Board firmware 0.5.0+: what the identification found (docs/ble-gps-protocol.md, class 4).
+     * detail 1 = bandwidth MHz (low byte) | Wi-Fi verdict << 8, detail 2 = OFDM symbol, 0.1 µs.
+     */
+    fun digitalDetails(d1: Int, d2: Int): String? {
+        if (d1 == 0 && d2 == 0) return null // not identified (older firmware)
+        val parts = mutableListOf<String>()
+        when (d1 shr 8) {
+            1 -> parts += "not Wi-Fi"
+            2 -> parts += "not Wi-Fi (weak Wi-Fi near)"
+            3 -> parts += "Wi-Fi network"
+            4 -> parts += "Wi-Fi frames"
+            5 -> parts += "OpenIPC video link"
+        }
+        parts += if (d2 == 0) "no OFDM found" else "OFDM symbol %.1f µs".format(d2 / 10.0)
+        if (d1 and 0xFF != 0) parts += "${d1 and 0xFF} MHz wide"
+        return parts.joinToString(", ")
     }
 
     fun source(src: Int): String = when (src) {

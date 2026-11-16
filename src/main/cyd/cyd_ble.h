@@ -49,5 +49,7 @@ void ble_link_close(void);
 bool ble_link_open_now(void);
 /* Window lengths in ms (USB "linkwin"; defaults 1500 / 4000). */
 void ble_link_timing(uint32_t adv_ms, uint32_t max_ms);
+/* Boot counter kept in NVS (the "boot" field of hits). */
+uint16_t ble_boot_number(void);
 /* Counters for diagnostics. */
 void ble_stats(uint32_t *fixes, uint32_t *hits_sent, uint32_t *hits_queued, uint32_t *connects);

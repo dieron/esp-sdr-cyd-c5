@@ -37,6 +37,7 @@
 #include "cyd_plugin.h"
 #include "cyd_sd.h"
 #include "cyd_touch.h"
+#include "fpv_ident.h"
 #include "sdr_rx.h"
 
 static const char *TAG = "cyd";
@@ -2075,6 +2076,88 @@ static void usb_reply_ls(const char *dir) {
     fflush(stdout);
 }
 
+/* USB "ident <mhz> [save]": the FPV plugin's identification of a DIGITAL?
+ * signal (fpv_ident.h) at any frequency, e.g. on a known Wi-Fi channel. */
+static void usb_ident(unsigned mhz, bool save) {
+    if (ble_link_open_now()) {
+        printf("CYD-ERR busy (phone link window)\n");
+        return;
+    }
+    unsigned old = app->tuned_mhz;
+    lcd_wait_idle();
+    if (!sdr_tune(mhz)) {
+        printf("CYD-ERR cannot tune %u\n", mhz);
+        return;
+    }
+    if (save && !fpv_iq_ready()) {
+        printf("CYD-INFO no sd card: not saving\n");
+        save = false;
+    }
+    fpv_ident_t id = {0};
+    char names[4][40];
+    unsigned rates[4] = {0}, filters[4] = {0};
+    uint32_t utcs[4] = {0};
+    int nf = 0;
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < 4; i++) {
+        bool wide = i == 3;
+        sdr_bandwidth(wide ? 0 : 24);
+        const uint32_t *s = NULL;
+        uint32_t us = 0;
+        lcd_wait_idle();
+        if (sdr_capture(SAMPLES, wide ? SDR_RATE_80M : SDR_RATE_20M, &s, &us) != SDR_OK) {
+            printf("CYD-INFO capture %d failed\n", i + 1);
+            continue;
+        }
+        if (wide) {
+            fpv_band_width(s, SAMPLES, &id);
+        } else {
+            fpv_ident_t t = id;
+            int64_t o0 = esp_timer_get_time();
+            fpv_ofdm_scan(s, SAMPLES, 20000000, sdr_scratch(), &t);
+            printf("CYD-INFO ofdm %d: symbol %lu ns corr %u median %u (%lld us)\n", i + 1, (unsigned long)t.tu_ns,
+                   t.cp_x1000, t.base_x1000, (long long)(esp_timer_get_time() - o0));
+            if (t.tu_ns && (!id.tu_ns || t.cp_x1000 > id.cp_x1000)) {
+                id.tu_ns = t.tu_ns;
+                id.cp_x1000 = t.cp_x1000;
+            }
+            if (t.base_x1000 > id.base_x1000) id.base_x1000 = t.base_x1000;
+            id.ofdm_done = true;
+        }
+        if (save) {
+            snprintf(names[nf], sizeof(names[nf]), "b%05u_usb_%u_%uM_%d", ble_boot_number(), mhz, wide ? 80 : 20, i + 1);
+            if (fpv_iq_data(names[nf], s, SAMPLES)) {
+                rates[nf] = wide ? 80000000 : 20000000;
+                filters[nf] = wide ? 0 : 24;
+                utcs[nf] = gps_utc_now();
+                nf++;
+            }
+        }
+    }
+    sdr_release();
+    fpv_wifi_listen(mhz, 300, &id);
+    for (int i = 0; i < nf; i++) {
+        fpv_iq_info_t in = {.name = names[i], .rate_hz = rates[i], .mhz = mhz, .n = SAMPLES, .filter_mhz = filters[i],
+                            .utc = utcs[i], .cls = "USB IDENT"};
+        fpv_iq_meta(&in, &id);
+    }
+    char vt[96];
+    fpv_ident_text(&id, vt, sizeof(vt));
+    printf("CYD-IDENT %u MHz: %s | wifi %u ch %u rssi %d frames %u beacons %u wfb %u ssid '%s' | bw %u kHz%s centre %+d"
+           " kHz | ofdm %lu ns corr %u median %u | %d files, %lld ms\n",
+           mhz, vt, id.wifi, id.wifi_chan, id.wifi_rssi, id.frames, id.beacons, id.wfb, id.ssid, id.bw_khz,
+           id.bw_wide ? "+" : "", id.centre_khz, (unsigned long)id.tu_ns, id.cp_x1000, id.base_x1000, nf,
+           (long long)((esp_timer_get_time() - t0) / 1000));
+    /* back to what the screen was doing */
+    if (app->plugin) {
+        app->tuned_mhz = mhz;
+        app->plug_bw = 0;
+    } else {
+        sdr_tune(old);
+        apply_bandwidth();
+    }
+}
+
 static void usb_command(char *line) {
     char *cmd = strtok(line, " \t\r");
     if (!cmd) return;
@@ -2116,6 +2199,8 @@ static void usb_command(char *line) {
     } else if (!strcmp(cmd, "fixnow")) {
         ble_request_fix();
         printf("CYD-OK fixnow\n");
+    } else if (!strcmp(cmd, "ident") && a1) {
+        usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
     } else if (!strcmp(cmd, "hittest")) {
         ble_hit_t h = {.source = HIT_SRC_FPV, .cls = HIT_PAL, .mhz = 5658, .band = 'R', .chan = 1,
                        .level_db = 30, .detail1 = 99};
@@ -2123,7 +2208,7 @@ static void usb_command(char *line) {
         printf("CYD-OK hittest\n");
     } else {
         printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
-               " fixnow, hittest, linkwin <adv_ms> <max_ms>\n");
+               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save]\n");
     }
     fflush(stdout);
 }

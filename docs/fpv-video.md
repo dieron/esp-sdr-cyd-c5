@@ -117,3 +117,83 @@ mostly noise. Hits go to the phone (`docs/ble-gps-protocol.md`) and to
 `fpv_hits.csv` in the evidence log: uptime s, UTC, latitude, longitude,
 accuracy m, cell, MHz, class, dB over the floor, sync lock %, and `sim` when
 SIM was on.
+
+## Identifying DIGITAL? channels
+
+"DIGITAL?" only means continuous (duty 80 % and more), noise-like envelope and
+no line sync. A busy Wi-Fi router, a wireless bridge or a digital FPV link
+all look like that, and band A channels 2-7 (5845 down to 5745 MHz) sit
+exactly on Wi-Fi channels 169 down to 149. So a DIGITAL? cell at least 12 dB
+over the floor is identified before its hit is sent (`fpv_ident.c`):
+
+1. **OFDM test** on the verify snapshot and two more at 20 MS/s. OFDM symbols
+   start with a copy of their own end (the cyclic prefix), so the signal
+   correlates with itself one useful-symbol length later. The board averages
+   4 samples (5 MS/s), computes |Σ x[n]·x*[n+L]| / energy for lags of 1.2 to
+   205 µs, takes the strongest local peak and refines it at the full rate.
+   It counts as OFDM when the peak is at least 0.03, four times the median and
+   0.02 above it, and nothing correlates as strongly at half, a third or twice
+   the lag (a periodic signal does, OFDM does not). 3.2 µs is Wi-Fi
+   802.11a/n/ac (and OpenIPC), 12.8 µs Wi-Fi 6 data, 66.7 µs LTE-like
+   numerology. About 0.15 s per snapshot. The best of the three is kept.
+2. **Bandwidth** from one 80 MS/s snapshot with the widest filter: 625 kHz
+   groups of the Welch spectrum, floor = 20th percentile within ±36 MHz, peak
+   within ±6 MHz of the cell; the width is where the level stays within
+   10 dB of the peak (and 3 dB over the floor), one low group allowed (the DC
+   notch). "Wide" when it reaches the edge of the view.
+3. **Wi-Fi listen:** the SDR hands the radio back (`sdr_release()`), and the
+   chip's own Wi-Fi receiver listens in promiscuous mode for 300 ms on each
+   20 MHz Wi-Fi channel within 10 MHz of the cell (one or two). Beacons give
+   the network name; wfb-ng (OpenIPC) frames are data frames sent from the
+   fixed address 57:42:… ("WB"). Verdicts: OpenIPC video (3+ wfb-ng frames),
+   Wi-Fi network (a beacon at -80 dBm or stronger), Wi-Fi frames without
+   beacons (5+ strong frames), only weak Wi-Fi, nothing heard, no Wi-Fi
+   channel here.
+
+A Wi-Fi network or strong Wi-Fi frames turn the cell into **WIFI** (blue, no
+hit). Other cells stay DIG (or **IPC** for OpenIPC) and their hit carries the
+result (`docs/ble-gps-protocol.md`, class 4). Cells within 8 MHz share one
+result; a cell is identified again after 60 s. The whole identification takes
+about a second (four snapshots, the OFDM tests, 0.3-0.6 s of listening).
+Entering WATCH or CLEAR stops one in progress.
+
+**Tap a DIG or WIFI cell** for its details: Wi-Fi verdict and frame counts,
+OFDM symbol length, width and centre, a likely class and how many snapshots
+were saved; WATCH still opens the analog watch screen.
+
+Every identification is a line in `fpv_ident.csv` (evidence log): uptime s,
+UTC, latitude, longitude, accuracy m, cell, MHz, dB over the floor, Wi-Fi
+verdict (1-6 as in the protocol), SSID (commas replaced), best RSSI dBm,
+frames, beacons, wfb-ng frames, bandwidth kHz, 1 = at least, centre kHz, OFDM
+symbol ns, prefix correlation ×1000, median ×1000, files saved, `sim`.
+
+USB `ident <mhz> [save]` runs the same identification at any frequency (and
+saves the snapshots with `save`), for tests on a known Wi-Fi channel.
+
+### Snapshots on the SD card
+
+With a FAT32 card in the slot, the identification's four snapshots go to
+`iq/` as SigMF: `bBBBBB_SSSS_CELL_MHZ_RATEM_N.sigmf-data` (ci16_le: the
+receiver's 10-bit I and Q in int16, 64 KB each) and a `.sigmf-meta` written
+once the verdict is known (sample rate, frequency, UTC time, the board's
+position as `core:geolocation` when the phone gave one, cell, level and the
+whole identification under `espsdr:ident`). Without a card everything else
+works the same; the board tries to mount it again at most every 30 s. The
+card must be FAT32 (ESP-IDF's FAT driver has no exFAT): Windows only formats
+cards up to 32 GB as FAT32, larger ones need a tool such as Rufus.
+
+A snapshot is 0.8 ms (20 MS/s) or 0.2 ms (80 MS/s): enough to measure a
+signal, far too short for a video frame (17-33 ms), and the digital FPV
+systems are proprietary and mostly encrypted anyway, so these files tell
+what a signal is, not what it shows.
+
+`tools/fpv_iq_report.py <folder>` makes an HTML page from a folder of them:
+spectrum, spectrogram, power over time, the board's OFDM test redone in numpy
+with the lag curve, the occupied bandwidth and a count of 802.11 short
+preambles (0.8 µs repeated) in the 20 MS/s snapshots, next to the board's
+verdict. `--selftest` runs the checks on synthetic signals: Wi-Fi OFDM at 3
+and 12 dB SNR (3.2 µs found), LTE-like OFDM at 12 dB (66.65 µs found; at 3 dB
+its 7 % prefix is too weak for one snapshot, a known limit), noise and an FM
+carrier with line-rate modulation (no OFDM), and the 16.6 MHz width of Wi-Fi.
+
+Not yet tested on the board with real signals (written while it was away).

@@ -4,6 +4,7 @@ import dev.espsdr.companion.protocol.CmdCodec
 import dev.espsdr.companion.protocol.FixCodec
 import dev.espsdr.companion.protocol.FixData
 import dev.espsdr.companion.protocol.Hit
+import dev.espsdr.companion.protocol.HitClass
 import dev.espsdr.companion.protocol.HitCodec
 import dev.espsdr.companion.protocol.HitPlacer
 import dev.espsdr.companion.protocol.PhonePosition
@@ -241,6 +242,16 @@ class ProtocolTest {
         assertEquals(50.0, p.latitude!!, 0.0)
         val none = HitPlacer.place(hit(null, null), { null }, null)
         assertNull(none.latitude)
+    }
+
+    @Test
+    fun digitalDetails() {
+        assertNull(HitClass.details(HitClass.DIGITAL, 0, 0))
+        assertEquals("not Wi-Fi, OFDM symbol 66.7 µs, 18 MHz wide",
+            HitClass.details(HitClass.DIGITAL, (1 shl 8) or 18, 667))
+        assertEquals("OpenIPC video link, OFDM symbol 3.2 µs, 17 MHz wide",
+            HitClass.details(HitClass.DIGITAL, (5 shl 8) or 17, 32))
+        assertEquals("not Wi-Fi, no OFDM found", HitClass.details(HitClass.DIGITAL, 1 shl 8, 0))
     }
 
     @Test

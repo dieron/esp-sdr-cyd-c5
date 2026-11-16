@@ -13,6 +13,11 @@
  * dozen lines of every snapshot into the picture by capture time (see
  * fpv_dsp.c). SCOPE shows the demodulated signal of two lines instead.
  *
+ * A strong DIGITAL? cell is then identified (fpv_ident.c): two more 20 MS/s
+ * snapshots for the OFDM test, an 80 MS/s one for the bandwidth, and a short
+ * listen with the Wi-Fi receiver. Router channels become WIFI and send no hit;
+ * the snapshots go to the SD card as SigMF for a closer look on a PC.
+ *
  * SIM adds a simulated PAL transmitter on R1 (5658 MHz) to the real captures,
  * so the whole path can be seen working without a transmitter. */
 #include <stdio.h>
@@ -27,6 +32,7 @@
 #include "cyd_ble.h"
 #include "cyd_plugin.h"
 #include "fpv_dsp.h"
+#include "fpv_ident.h"
 
 static const char *TAG = "fpv";
 
@@ -55,11 +61,17 @@ static const uint16_t chan_mhz[ROWS][COLS] = {
 #define CAND_DB     6 /* verify channels this far above the floor */
 #define VERIFY_MAX  3 /* per sweep */
 
+#define IDENT_EVERY_MS 60000 /* identify a cell again after this */
+#define IDENT_NEAR_MHZ 8     /* cells this close share one identification */
+#define IDENT_SNAPS_20M 3    /* OFDM tests (the verify snapshot is the first) */
+#define IDENT_FILES (IDENT_SNAPS_20M + 1)
+#define WIFI_DWELL_MS 300    /* per Wi-Fi channel; beacons come every ~100 ms */
+
 #define SIM_MHZ 5658
 #define SIM_NAME "R1"
 
-enum { CL_NONE, CL_QUIET, CL_VIDEO, CL_FM, CL_DIGITAL, CL_BURSTY };
-static const char *class_names[] = {"", "QUIET", "VIDEO", "FM", "DIGITAL?", "BURSTY"};
+enum { CL_NONE, CL_QUIET, CL_VIDEO, CL_FM, CL_DIGITAL, CL_BURSTY, CL_WIFI };
+static const char *class_names[] = {"", "QUIET", "VIDEO", "FM", "DIGITAL?", "BURSTY", "WIFI"};
 
 typedef struct {
     uint8_t cls;      /* HIT_* last sent, 0 = none */
@@ -73,6 +85,10 @@ typedef struct {
     uint8_t cls, std, fails;
     int64_t verified_ms;
     int env, duty;
+    /* identification of a DIGITAL? signal (0 = never) */
+    int64_t ident_ms;
+    fpv_ident_t id;
+    uint8_t id_files; /* snapshots saved to the SD card */
 } chres_t;
 
 /* ---------- layout ---------- */
@@ -92,7 +108,7 @@ typedef struct {
 #define PIC_Y0   40
 #define DB_RANGE 30 /* dB of colour scale above the floor */
 
-enum { ID_TABLE = 1, ID_BTN = 10, ID_PIC = 30 };
+enum { ID_TABLE = 1, ID_BTN = 10, ID_PIC = 30, ID_INFO_WATCH = 40, ID_INFO_CLOSE = 41 };
 
 typedef enum { M_SCAN, M_WATCH } mode_t;
 
@@ -112,6 +128,19 @@ typedef struct {
     int64_t sweep_t0_ms;
     uint32_t sweep_ms;
     unsigned sweeps;
+    /* identification in progress */
+    bool id_on;
+    int id_r, id_k, id_step, id_level_db, id_nfiles;
+    unsigned id_mhz;
+    uint16_t id_seq;
+    fpv_ident_t id;
+    struct {
+        char name[40];
+        unsigned rate, filter;
+        uint32_t utc;
+    } id_file[IDENT_FILES];
+    /* details panel of a cell, -1 = closed */
+    int info_r, info_k;
     /* watch */
     int wr, wc; /* watched cell */
     int fine;   /* MHz added to the channel frequency */
@@ -178,6 +207,8 @@ static bool fpv_start(void) {
     st->step = 0;
     st->nverify = st->iverify = 0;
     st->sweep_t0_ms = ui_now_ms();
+    st->id_on = false;
+    st->info_r = -1;
     return true;
 }
 
@@ -300,7 +331,7 @@ static void sweep_done(void) {
  * after 60 s, or 6 dB stronger than when last sent (at most every 10 s). FM
  * and digital-looking cells need 12 dB over the floor. */
 static void maybe_hit(int r, int k, const chres_t *e, unsigned lock_pct) {
-    if (e->cls != CL_VIDEO && e->cls != CL_FM && e->cls != CL_DIGITAL) return;
+    if (e->cls != CL_VIDEO && e->cls != CL_FM && e->cls != CL_DIGITAL) return; /* not WIFI */
     hitmem_t *m = &st->hm[r][k];
     int64_t t = ui_now_ms();
     uint8_t hc = e->cls == CL_VIDEO ? (e->std == FPV_STD_NTSC ? HIT_NTSC : HIT_PAL)
@@ -320,6 +351,10 @@ static void maybe_hit(int r, int k, const chres_t *e, unsigned lock_pct) {
     ble_hit_t h = {.source = HIT_SRC_FPV | (st->sim ? HIT_SIM : 0), .cls = hc, .mhz = chan_mhz[r][k],
                    .band = row_names[r], .chan = (uint8_t)(k + 1), .level_db = (int8_t)(db > 127 ? 127 : db),
                    .detail1 = (uint16_t)lock_pct};
+    if (hc == HIT_DIGITAL) {
+        h.detail1 = fpv_ident_detail1(&e->id);
+        h.detail2 = fpv_ident_detail2(&e->id);
+    }
     ble_hit(&h);
     static const char *hn[] = {"", "PAL", "NTSC", "FM", "DIGITAL", "BURSTS", "RADAR"};
     char pos[64], line[128];
@@ -329,6 +364,123 @@ static void maybe_hit(int r, int k, const chres_t *e, unsigned lock_pct) {
              chan_mhz[r][k], hn[hc], db, lock_pct, st->sim ? ",sim" : "");
     ESP_LOGI(TAG, "hit %s", line);
     ui_log_append("fpv_hits.csv", line);
+}
+
+/* ---------- identification of DIGITAL? cells ---------- */
+
+static void ident_save(const uint32_t *w, const plug_capture_t *c) {
+    if (st->id_nfiles >= IDENT_FILES || !fpv_iq_ready()) return;
+    char nm[3];
+    cell_name(st->id_r, st->id_k, nm);
+    unsigned rate = rate_hz(c->rate);
+    char *name = st->id_file[st->id_nfiles].name;
+    snprintf(name, sizeof(st->id_file[0].name), "b%05u_%04u_%s_%u_%uM_%d", ble_boot_number(), st->id_seq, nm, c->mhz,
+             rate / 1000000, st->id_nfiles + 1);
+    if (!fpv_iq_data(name, w, c->n)) return;
+    st->id_file[st->id_nfiles].rate = rate;
+    st->id_file[st->id_nfiles].filter = c->bw_mhz;
+    st->id_file[st->id_nfiles].utc = gps_utc_now();
+    st->id_nfiles++;
+}
+
+/* the metadata of the saved snapshots, now that the verdict is known */
+static void ident_metas(void) {
+    char nm[3];
+    cell_name(st->id_r, st->id_k, nm);
+    for (int i = 0; i < st->id_nfiles; i++) {
+        fpv_iq_info_t in = {.name = st->id_file[i].name, .rate_hz = st->id_file[i].rate, .mhz = st->id_mhz,
+                            .n = SDR_MAX_SAMPLES, .filter_mhz = st->id_file[i].filter, .utc = st->id_file[i].utc,
+                            .cell = nm, .cls = "DIGITAL?", .level_db = st->id_level_db, .sim = st->sim};
+        fpv_iq_meta(&in, &st->id);
+    }
+}
+
+static void ident_abort(void) {
+    if (!st->id_on) return;
+    st->id_on = false;
+    ident_metas();
+}
+
+/* A DIGITAL? cell worth a hit: true when its hit must wait for an
+ * identification (started now, or another one is running); false when a
+ * fresh result is at hand (in e->id). */
+static bool ident_needed(int r, int k, const uint32_t *w, const plug_capture_t *c) {
+    chres_t *e = &st->res[r][k];
+    int64_t t = ui_now_ms();
+    if (e->ident_ms && t - e->ident_ms < IDENT_EVERY_MS) return false;
+    /* one wide signal makes neighbouring cells DIGITAL? too: share the result */
+    for (int i = 0; i < NCH; i++) {
+        chres_t *o = &st->res[i / COLS][i % COLS];
+        if (o == e || !o->ident_ms || t - o->ident_ms >= IDENT_EVERY_MS) continue;
+        if (abs((int)chan_mhz[i / COLS][i % COLS] - (int)c->mhz) > IDENT_NEAR_MHZ) continue;
+        e->id = o->id;
+        e->ident_ms = o->ident_ms;
+        e->id_files = 0;
+        return false;
+    }
+    if (st->id_on) return true; /* next verify */
+    st->id_on = true;
+    st->id_r = r;
+    st->id_k = k;
+    st->id_mhz = c->mhz;
+    st->id_step = 1;
+    st->id_seq++;
+    st->id_nfiles = 0;
+    st->id_level_db = (e->level_q4 - st->floor_q4) / 4;
+    memset(&st->id, 0, sizeof(st->id));
+    fpv_ofdm_scan(w, c->n, rate_hz(c->rate), sdr_scratch(), &st->id);
+    ident_save(w, c);
+    return true;
+}
+
+static void ident_finish(void) {
+    sdr_release(); /* the Wi-Fi receiver needs the radio in its normal mode */
+    fpv_wifi_listen(st->id_mhz, WIFI_DWELL_MS, &st->id);
+    st->id_on = false;
+    chres_t *e = &st->res[st->id_r][st->id_k];
+    e->id = st->id;
+    e->ident_ms = ui_now_ms();
+    e->id_files = (uint8_t)st->id_nfiles;
+    if (e->cls == CL_DIGITAL && (st->id.wifi == FPV_WIFI_NET || st->id.wifi == FPV_WIFI_DATA)) e->cls = CL_WIFI;
+    ident_metas();
+    char vt[96], pos[64], ssid[40], line[256], nm[3];
+    fpv_ident_text(&st->id, vt, sizeof(vt));
+    cell_name(st->id_r, st->id_k, nm);
+    ESP_LOGI(TAG, "ident %s %u MHz: %s (%d files)", nm, st->id_mhz, vt, st->id_nfiles);
+    ble_pos_csv(pos, sizeof(pos));
+    int j = 0;
+    for (const char *p = st->id.ssid; *p && j < (int)sizeof(ssid) - 1; p++)
+        ssid[j++] = (*p == ',' || *p < 0x20 || *p > 0x7e) ? '_' : *p;
+    ssid[j] = 0;
+    /* uptime s, utc, lat, lon, acc m, cell, MHz, dB over floor, wifi verdict, ssid, rssi, frames, beacons,
+     * wfb frames, bandwidth kHz, at least, centre kHz, OFDM symbol ns, cp corr x1000, median x1000, files, sim */
+    snprintf(line, sizeof(line), "%lld,%s,%s,%u,%d,%u,%s,%d,%u,%u,%u,%u,%d,%d,%u,%u,%u,%d%s",
+             (long long)(ui_now_ms() / 1000), pos, nm, st->id_mhz, st->id_level_db, st->id.wifi, ssid,
+             st->id.wifi_rssi, st->id.frames, st->id.beacons, st->id.wfb, st->id.bw_khz, st->id.bw_wide,
+             st->id.centre_khz, (unsigned)st->id.tu_ns, st->id.cp_x1000, st->id.base_x1000, st->id_nfiles,
+             st->sim ? ",sim" : "");
+    ui_log_append("fpv_ident.csv", line);
+    if (e->cls == CL_DIGITAL) maybe_hit(st->id_r, st->id_k, e, 0);
+}
+
+static void ident_process(const uint32_t *w, const plug_capture_t *c) {
+    if (w) {
+        if (st->id_step < IDENT_SNAPS_20M) {
+            fpv_ident_t t = st->id;
+            fpv_ofdm_scan(w, c->n, rate_hz(c->rate), sdr_scratch(), &t);
+            /* keep the clearest OFDM result of the snapshots */
+            if (t.tu_ns && (!st->id.tu_ns || t.cp_x1000 > st->id.cp_x1000)) {
+                st->id.tu_ns = t.tu_ns;
+                st->id.cp_x1000 = t.cp_x1000;
+            }
+            if (!st->id.tu_ns && t.base_x1000 > st->id.base_x1000) st->id.base_x1000 = t.base_x1000;
+            st->id.ofdm_done = true;
+        } else {
+            fpv_band_width(w, c->n, &st->id);
+        }
+        ident_save(w, c);
+    }
+    if (++st->id_step > IDENT_SNAPS_20M) ident_finish();
 }
 
 static void verify_process(const uint32_t *w, const plug_capture_t *c) {
@@ -368,6 +520,10 @@ static void verify_process(const uint32_t *w, const plug_capture_t *c) {
             e->env = a.env_x100;
             e->duty = a.duty_pct;
             e->verified_ms = t0;
+            if (cls == CL_DIGITAL && e->level_q4 >= st->floor_q4 + 12 * 4) {
+                if (ident_needed(r, k, w, c)) continue; /* the hit follows the identification */
+                if (e->id.wifi == FPV_WIFI_NET || e->id.wifi == FPV_WIFI_DATA) e->cls = CL_WIFI;
+            }
             maybe_hit(r, k, e, a.expected ? (unsigned)(a.matched * 100 / a.expected) : 0);
         }
     ESP_LOGI(TAG, "verify %u MHz: %s%s carrier %+d kHz env %d duty %d edges %d matched %d/%d", c->mhz,
@@ -378,6 +534,8 @@ static void verify_process(const uint32_t *w, const plug_capture_t *c) {
 /* ---------- watch ---------- */
 
 static void watch_enter(int r, int k) {
+    ident_abort();
+    st->info_r = -1;
     st->mode = M_WATCH;
     st->wr = r;
     st->wc = k;
@@ -480,6 +638,18 @@ static bool fpv_plan(plug_capture_t *c) {
         c->n = SDR_MAX_SAMPLES;
         return true;
     }
+    if (st->id_on) {
+        c->mhz = st->id_mhz;
+        c->n = SDR_MAX_SAMPLES;
+        if (st->id_step < IDENT_SNAPS_20M) {
+            c->rate = SDR_RATE_20M;
+            c->bw_mhz = 24;
+        } else {
+            c->rate = SDR_RATE_80M;
+            c->bw_mhz = 0;
+        }
+        return true;
+    }
     if (st->iverify < st->nverify) {
         c->mhz = st->verify_q[st->iverify];
         c->rate = SDR_RATE_20M;
@@ -504,6 +674,10 @@ static void fpv_process(const uint32_t *w, const plug_capture_t *c, int64_t t_en
     }
     if (st->mode == M_WATCH) {
         if (w) watch_process(w, c, t0_ps);
+        return;
+    }
+    if (st->id_on) {
+        ident_process(w, c);
         return;
     }
     if (st->iverify < st->nverify) {
@@ -534,6 +708,7 @@ static uint16_t class_colour(int cls) {
     case CL_FM: return ui_rgb(80, 220, 255);
     case CL_DIGITAL: return ui_rgb(230, 110, 255);
     case CL_BURSTY: return ui_rgb(150, 150, 150);
+    case CL_WIFI: return ui_rgb(110, 150, 255);
     default: return ui_col.dim;
     }
 }
@@ -561,6 +736,11 @@ static void build_scan(void) {
         snprintf(b, sizeof(b), "VIDEO %s %u %s - TAP IT", nm, chan_mhz[vr][vk],
                  st->res[vr][vk].std == FPV_STD_NTSC ? "NTSC" : "PAL");
         ui_text(4, HEAD_Y, 1, class_colour(CL_VIDEO), b);
+    } else if (st->id_on) {
+        char nm[3];
+        cell_name(st->id_r, st->id_k, nm);
+        snprintf(b, sizeof(b), "IDENTIFYING %s %u: DIGITAL?", nm, st->id_mhz);
+        ui_text(4, HEAD_Y, 1, class_colour(CL_DIGITAL), b);
     } else if (!st->floor_valid) {
         ui_text(4, HEAD_Y, 1, ui_col.dim, "FIRST SWEEP...");
     } else {
@@ -581,10 +761,12 @@ static void build_scan(void) {
         for (int k = 0; k < COLS; k++) {
             const chres_t *e = &st->res[r][k];
             int x = TAB_X0 + k * TAB_COL, y = TAB_Y0 + r * TAB_ROW;
-            if (e->cls == CL_VIDEO || e->cls == CL_FM || e->cls == CL_DIGITAL || e->cls == CL_BURSTY) {
-                const char *t = e->cls == CL_VIDEO ? (e->std == FPV_STD_NTSC ? "NTSC" : "PAL")
-                                : e->cls == CL_FM  ? "FM"
-                                : e->cls == CL_DIGITAL ? "DIG"
+            if (e->cls == CL_VIDEO || e->cls == CL_FM || e->cls == CL_DIGITAL || e->cls == CL_BURSTY ||
+                e->cls == CL_WIFI) {
+                const char *t = e->cls == CL_VIDEO     ? (e->std == FPV_STD_NTSC ? "NTSC" : "PAL")
+                                : e->cls == CL_FM      ? "FM"
+                                : e->cls == CL_DIGITAL ? (e->ident_ms && e->id.wifi == FPV_WIFI_OPENIPC ? "IPC" : "DIG")
+                                : e->cls == CL_WIFI    ? "WIFI"
                                                        : "PKT";
                 ui_text_center(x + TAB_COL / 2, y + 6, 1, class_colour(e->cls), t);
             } else {
@@ -611,6 +793,7 @@ static void build_legend(void) {
         {CL_FM, "FM", "STEADY CARRIER, NO VIDEO SYNC"},
         {CL_DIGITAL, "DIG", "CONTINUOUS WIDEBAND: DIGITAL?"},
         {CL_BURSTY, "PKT", "BURSTS: WI-FI OR OTHER PACKETS"},
+        {CL_WIFI, "WIFI", "CONTINUOUS, BUT WI-FI FRAMES HEARD"},
     };
     int y = 42;
     ui_text(18, y, 1, ui_col.accent, "CELL COLOUR = LEVEL ABOVE THE NOISE");
@@ -622,9 +805,85 @@ static void build_legend(void) {
     ui_text(18, y, 1, ui_col.peak, "5885");
     ui_text(80, y, 1, ui_col.text, "ABOVE 5850 MHZ: UNTESTED ON C5");
     y += 18;
-    ui_text(18, y, 1, ui_col.dim, "TAP A CHANNEL TO WATCH IT. SIM ADDS A");
-    ui_text(18, y + 10, 1, ui_col.dim, "TEST TRANSMITTER ON R1 5658 (PAL).");
-    ui_text(18, y + 26, 1, ui_col.dim, "TAP TO CLOSE");
+    ui_text(18, y, 1, ui_col.dim, "TAP A CHANNEL TO WATCH IT, DIG/WIFI FOR");
+    ui_text(18, y + 10, 1, ui_col.dim, "DETAILS. SIM: TEST VTX ON R1 5658 (PAL).");
+    ui_text(18, y + 24, 1, ui_col.dim, "TAP TO CLOSE");
+}
+
+/* What the identification of a DIGITAL?/WIFI cell found. */
+static void build_info(void) {
+    const chres_t *e = &st->res[st->info_r][st->info_k];
+    const fpv_ident_t *id = &e->id;
+    char b[64], nm[3];
+    int x = 16, y = 40;
+    ui_rect(8, 34, UI_W - 8, BTN_Y0 - 4, ui_col.panel, true, ui_col.border);
+    cell_name(st->info_r, st->info_k, nm);
+    snprintf(b, sizeof(b), "%s %u MHZ  %s  %+d DB", nm, chan_mhz[st->info_r][st->info_k], class_names[e->cls],
+             st->floor_valid ? (e->level_q4 - st->floor_q4) / 4 : 0);
+    ui_text(x, y, 1, class_colour(e->cls), b);
+    y += 14;
+    if (!e->ident_ms) {
+        ui_text(x, y, 1, ui_col.dim, "NOT IDENTIFIED YET (NEEDS 12 DB)");
+    } else {
+        snprintf(b, sizeof(b), "CHECKED %u S AGO", (unsigned)((ui_now_ms() - e->ident_ms) / 1000));
+        ui_text(x, y, 1, ui_col.dim, b);
+        y += 14;
+        switch (id->wifi) {
+        case FPV_WIFI_NONE: snprintf(b, sizeof(b), "WI-FI: NOTHING HEARD ON CH %u", id->wifi_chan); break;
+        case FPV_WIFI_WEAK: snprintf(b, sizeof(b), "WI-FI: ONLY WEAK FRAMES (%d DBM)", id->wifi_rssi); break;
+        case FPV_WIFI_NET:
+            snprintf(b, sizeof(b), "WI-FI NETWORK \"%.22s\"", id->ssid[0] ? id->ssid : "HIDDEN");
+            break;
+        case FPV_WIFI_DATA: snprintf(b, sizeof(b), "WI-FI FRAMES, NO BEACONS (%d DBM)", id->wifi_rssi); break;
+        case FPV_WIFI_OPENIPC: snprintf(b, sizeof(b), "OPENIPC (WFB-NG) FRAMES: %u", id->wfb); break;
+        case FPV_WIFI_NO_CHANNEL: snprintf(b, sizeof(b), "WI-FI: NO WI-FI CHANNEL HERE"); break;
+        default: snprintf(b, sizeof(b), "WI-FI: NOT CHECKED"); break;
+        }
+        ui_text(x, y, 1, ui_col.text, b);
+        y += 12;
+        if (id->frames) {
+            snprintf(b, sizeof(b), "  %u FRAMES, %u BEACONS, BEST %d DBM CH %u", id->frames, id->beacons,
+                     id->wifi_rssi, id->wifi_chan);
+            ui_text(x, y, 1, ui_col.dim, b);
+            y += 12;
+        }
+        if (id->tu_ns)
+            snprintf(b, sizeof(b), "OFDM: SYMBOL %u.%u US (CP CORR %u.%02u)", (unsigned)(id->tu_ns / 1000),
+                     (unsigned)(id->tu_ns % 1000 / 100), id->cp_x1000 / 1000, id->cp_x1000 % 1000 / 10);
+        else
+            snprintf(b, sizeof(b), "OFDM: NOT FOUND");
+        ui_text(x, y + 2, 1, ui_col.text, b);
+        y += 14;
+        if (id->bw_khz)
+            snprintf(b, sizeof(b), "WIDTH: %s%u.%u MHZ, CENTRE %c%d.%d MHZ", id->bw_wide ? ">" : "", id->bw_khz / 1000,
+                     id->bw_khz % 1000 / 100, id->centre_khz < 0 ? '-' : '+', abs(id->centre_khz) / 1000,
+                     abs(id->centre_khz) % 1000 / 100);
+        else
+            snprintf(b, sizeof(b), "WIDTH: NO CLEAR SIGNAL IN 80 MHZ VIEW");
+        ui_text(x, y, 1, ui_col.text, b);
+        y += 16;
+        const char *g;
+        if (id->wifi == FPV_WIFI_OPENIPC)
+            g = "OPENIPC DIGITAL FPV VIDEO";
+        else if (id->wifi == FPV_WIFI_NET || id->wifi == FPV_WIFI_DATA)
+            g = "WI-FI TRAFFIC, NOT FPV VIDEO";
+        else if (id->tu_ns > 3100 && id->tu_ns < 3300)
+            g = "WI-FI-LIKE OFDM, NO FRAMES DECODED";
+        else if (id->tu_ns)
+            g = "NON-WI-FI OFDM LINK (DIGITAL)";
+        else
+            g = "NOT WI-FI, NO OFDM FOUND";
+        snprintf(b, sizeof(b), "LIKELY: %s", g);
+        ui_text(x, y, 1, class_colour(CL_DIGITAL), b);
+        y += 14;
+        if (e->id_files)
+            snprintf(b, sizeof(b), "%u SNAPSHOTS SAVED IN SD:/IQ", e->id_files);
+        else
+            snprintf(b, sizeof(b), "NO SNAPSHOTS SAVED (SD CARD?)");
+        ui_text(x, y, 1, ui_col.dim, b);
+    }
+    ui_button(16, BTN_Y0 - 30, 150, BTN_Y0 - 8, ID_INFO_WATCH, false, "WATCH");
+    ui_button(170, BTN_Y0 - 30, UI_W - 16, BTN_Y0 - 8, ID_INFO_CLOSE, false, "CLOSE");
 }
 
 static void build_watch(void) {
@@ -691,6 +950,8 @@ static void fpv_build(void) {
         build_watch();
     else if (legend_on)
         build_legend();
+    else if (st->info_r >= 0)
+        build_info();
     else
         build_scan();
 }
@@ -787,10 +1048,22 @@ static void fpv_tap(int id, int x, int y) {
         legend_on = false;
         return;
     }
+    if (st->mode == M_SCAN && st->info_r >= 0) {
+        if (id == ID_INFO_WATCH)
+            watch_enter(st->info_r, st->info_k);
+        else if (id == ID_INFO_CLOSE)
+            st->info_r = -1;
+        return;
+    }
     if (st->mode == M_SCAN) {
         if (id == ID_TABLE) {
             int r = (y - TAB_Y0) / TAB_ROW, k = (x - TAB_X0) / TAB_COL;
             if (x < TAB_X0 || r < 0 || r >= ROWS || k < 0 || k >= COLS) return;
+            if (st->res[r][k].cls == CL_DIGITAL || st->res[r][k].cls == CL_WIFI) {
+                st->info_r = r;
+                st->info_k = k;
+                return;
+            }
             watch_enter(r, k);
             return;
         }
@@ -801,6 +1074,7 @@ static void fpv_tap(int id, int x, int y) {
             ui_message(st->sim ? "SIM: TEST VTX ON R1 5658" : "SIM OFF");
             break;
         case 2:
+            ident_abort();
             memset(st->res, 0, sizeof(st->res));
             memset(st->col_valid, 0, sizeof(st->col_valid));
             st->floor_valid = false;

@@ -14,10 +14,10 @@ index 1b19d83..e622f64 100644
 +idf_build_set_property(CYD_LCD_SPI_MHZ "${CYD_LCD_SPI_MHZ}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..3bbd1e1 100644
+index bb82010..fac4d8f 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
-@@ -65,10 +65,30 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
+@@ -65,10 +65,31 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
      list(APPEND sources "common/burst_gain_table.c")
  endif()
  
@@ -29,7 +29,8 @@ index bb82010..3bbd1e1 100644
 +        message(FATAL_ERROR "ESP_SDR_CYD requires ESP32-C5")
 +    endif()
 +    list(APPEND sources "cyd/cyd_app.c" "cyd/cyd_display.c" "cyd/cyd_touch.c" "cyd/cyd_font.c" "cyd/cyd_sd.c"
-+        "cyd/fpv_dsp.c" "cyd/plug_fpv.c" "cyd/rdr_dsp.c" "cyd/plug_radar.c" "cyd/cyd_ble.c")
++        "cyd/fpv_dsp.c" "cyd/plug_fpv.c" "cyd/rdr_dsp.c" "cyd/plug_radar.c" "cyd/cyd_ble.c"
++        "cyd/fpv_ident.c")
 +    list(APPEND target_includes "cyd")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc fatfs sdmmc esp_driver_sdspi vfs esp_partition bt)
 +endif()
@@ -50,10 +51,10 @@ index bb82010..3bbd1e1 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..c3661e7
+index 0000000..492dae7
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2469 @@
+@@ -0,0 +1,2554 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -93,6 +94,7 @@ index 0000000..c3661e7
 +#include "cyd_plugin.h"
 +#include "cyd_sd.h"
 +#include "cyd_touch.h"
++#include "fpv_ident.h"
 +#include "sdr_rx.h"
 +
 +static const char *TAG = "cyd";
@@ -2131,6 +2133,88 @@ index 0000000..c3661e7
 +    fflush(stdout);
 +}
 +
++/* USB "ident <mhz> [save]": the FPV plugin's identification of a DIGITAL?
++ * signal (fpv_ident.h) at any frequency, e.g. on a known Wi-Fi channel. */
++static void usb_ident(unsigned mhz, bool save) {
++    if (ble_link_open_now()) {
++        printf("CYD-ERR busy (phone link window)\n");
++        return;
++    }
++    unsigned old = app->tuned_mhz;
++    lcd_wait_idle();
++    if (!sdr_tune(mhz)) {
++        printf("CYD-ERR cannot tune %u\n", mhz);
++        return;
++    }
++    if (save && !fpv_iq_ready()) {
++        printf("CYD-INFO no sd card: not saving\n");
++        save = false;
++    }
++    fpv_ident_t id = {0};
++    char names[4][40];
++    unsigned rates[4] = {0}, filters[4] = {0};
++    uint32_t utcs[4] = {0};
++    int nf = 0;
++    int64_t t0 = esp_timer_get_time();
++    for (int i = 0; i < 4; i++) {
++        bool wide = i == 3;
++        sdr_bandwidth(wide ? 0 : 24);
++        const uint32_t *s = NULL;
++        uint32_t us = 0;
++        lcd_wait_idle();
++        if (sdr_capture(SAMPLES, wide ? SDR_RATE_80M : SDR_RATE_20M, &s, &us) != SDR_OK) {
++            printf("CYD-INFO capture %d failed\n", i + 1);
++            continue;
++        }
++        if (wide) {
++            fpv_band_width(s, SAMPLES, &id);
++        } else {
++            fpv_ident_t t = id;
++            int64_t o0 = esp_timer_get_time();
++            fpv_ofdm_scan(s, SAMPLES, 20000000, sdr_scratch(), &t);
++            printf("CYD-INFO ofdm %d: symbol %lu ns corr %u median %u (%lld us)\n", i + 1, (unsigned long)t.tu_ns,
++                   t.cp_x1000, t.base_x1000, (long long)(esp_timer_get_time() - o0));
++            if (t.tu_ns && (!id.tu_ns || t.cp_x1000 > id.cp_x1000)) {
++                id.tu_ns = t.tu_ns;
++                id.cp_x1000 = t.cp_x1000;
++            }
++            if (t.base_x1000 > id.base_x1000) id.base_x1000 = t.base_x1000;
++            id.ofdm_done = true;
++        }
++        if (save) {
++            snprintf(names[nf], sizeof(names[nf]), "b%05u_usb_%u_%uM_%d", ble_boot_number(), mhz, wide ? 80 : 20, i + 1);
++            if (fpv_iq_data(names[nf], s, SAMPLES)) {
++                rates[nf] = wide ? 80000000 : 20000000;
++                filters[nf] = wide ? 0 : 24;
++                utcs[nf] = gps_utc_now();
++                nf++;
++            }
++        }
++    }
++    sdr_release();
++    fpv_wifi_listen(mhz, 300, &id);
++    for (int i = 0; i < nf; i++) {
++        fpv_iq_info_t in = {.name = names[i], .rate_hz = rates[i], .mhz = mhz, .n = SAMPLES, .filter_mhz = filters[i],
++                            .utc = utcs[i], .cls = "USB IDENT"};
++        fpv_iq_meta(&in, &id);
++    }
++    char vt[96];
++    fpv_ident_text(&id, vt, sizeof(vt));
++    printf("CYD-IDENT %u MHz: %s | wifi %u ch %u rssi %d frames %u beacons %u wfb %u ssid '%s' | bw %u kHz%s centre %+d"
++           " kHz | ofdm %lu ns corr %u median %u | %d files, %lld ms\n",
++           mhz, vt, id.wifi, id.wifi_chan, id.wifi_rssi, id.frames, id.beacons, id.wfb, id.ssid, id.bw_khz,
++           id.bw_wide ? "+" : "", id.centre_khz, (unsigned long)id.tu_ns, id.cp_x1000, id.base_x1000, nf,
++           (long long)((esp_timer_get_time() - t0) / 1000));
++    /* back to what the screen was doing */
++    if (app->plugin) {
++        app->tuned_mhz = mhz;
++        app->plug_bw = 0;
++    } else {
++        sdr_tune(old);
++        apply_bandwidth();
++    }
++}
++
 +static void usb_command(char *line) {
 +    char *cmd = strtok(line, " \t\r");
 +    if (!cmd) return;
@@ -2172,6 +2256,8 @@ index 0000000..c3661e7
 +    } else if (!strcmp(cmd, "fixnow")) {
 +        ble_request_fix();
 +        printf("CYD-OK fixnow\n");
++    } else if (!strcmp(cmd, "ident") && a1) {
++        usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
 +    } else if (!strcmp(cmd, "hittest")) {
 +        ble_hit_t h = {.source = HIT_SRC_FPV, .cls = HIT_PAL, .mhz = 5658, .band = 'R', .chan = 1,
 +                       .level_db = 30, .detail1 = 99};
@@ -2179,7 +2265,7 @@ index 0000000..c3661e7
 +        printf("CYD-OK hittest\n");
 +    } else {
 +        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
-+               " fixnow, hittest, linkwin <adv_ms> <max_ms>\n");
++               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save]\n");
 +    }
 +    fflush(stdout);
 +}
@@ -2525,10 +2611,10 @@ index 0000000..c3661e7
 +}
 diff --git a/main/cyd/cyd_ble.c b/main/cyd/cyd_ble.c
 new file mode 100644
-index 0000000..a76a812
+index 0000000..ae6ea08
 --- /dev/null
 +++ b/main/cyd/cyd_ble.c
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,508 @@
 +/* Phone link over BLE (NimBLE, GATT peripheral). The companion app connects,
 + * writes FIX records (position and time) and receives HIT records by
 + * indication. Protocol: docs/ble-gps-protocol.md (version 1). */
@@ -2965,6 +3051,10 @@ index 0000000..a76a812
 +        snprintf(buf, n, "NO PHONE");
 +}
 +
++uint16_t ble_boot_number(void) {
++    return boot_no;
++}
++
 +void ble_stats(uint32_t *fixes, uint32_t *sent, uint32_t *queued, uint32_t *connects) {
 +    *fixes = n_fix;
 +    *sent = n_sent;
@@ -3035,10 +3125,10 @@ index 0000000..a76a812
 +}
 diff --git a/main/cyd/cyd_ble.h b/main/cyd/cyd_ble.h
 new file mode 100644
-index 0000000..5d26273
+index 0000000..08e2ea6
 --- /dev/null
 +++ b/main/cyd/cyd_ble.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,55 @@
 +/* Phone link over BLE: position and time from the companion app, hits back to
 + * it. Protocol: docs/ble-gps-protocol.md (version 1). */
 +#pragma once
@@ -3090,6 +3180,8 @@ index 0000000..5d26273
 +bool ble_link_open_now(void);
 +/* Window lengths in ms (USB "linkwin"; defaults 1500 / 4000). */
 +void ble_link_timing(uint32_t adv_ms, uint32_t max_ms);
++/* Boot counter kept in NVS (the "boot" field of hits). */
++uint16_t ble_boot_number(void);
 +/* Counters for diagnostics. */
 +void ble_stats(uint32_t *fixes, uint32_t *hits_sent, uint32_t *hits_queued, uint32_t *connects);
 diff --git a/main/cyd/cyd_board.h b/main/cyd/cyd_board.h
@@ -3482,7 +3574,7 @@ index 0000000..f025c0a
 +const char *font_glyph(char c);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..5872b92
+index 0000000..82d0aaa
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
 @@ -0,0 +1,82 @@
@@ -3499,7 +3591,7 @@ index 0000000..5872b92
 +#include <stdbool.h>
 +#include <stdint.h>
 +
-+#define FW_VERSION "0.4.0"
++#define FW_VERSION "0.5.0"
 +
 +#include "sdr_rx.h"
 +
@@ -4620,12 +4712,615 @@ index 0000000..227a927
 +void fpv_sim_capture(fpv_sim_t *s, uint32_t *w, unsigned n, unsigned fs_hz, int64_t t0_ps);
 +/* Test picture: grey level of picture row r (0..rows-1), column x (0..1023). */
 +int fpv_sim_pixel(int r, int rows, int x);
+diff --git a/main/cyd/fpv_ident.c b/main/cyd/fpv_ident.c
+new file mode 100644
+index 0000000..22da964
+--- /dev/null
++++ b/main/cyd/fpv_ident.c
+@@ -0,0 +1,511 @@
++/* Identify "DIGITAL?" channels: OFDM cyclic prefix, occupied bandwidth and a
++ * Wi-Fi listen; raw snapshots to the SD card as SigMF. See fpv_ident.h. */
++#include "fpv_ident.h"
++
++#include <errno.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "esp_wifi.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++
++#include "cyd_ble.h"
++#include "cyd_plugin.h"
++#include "cyd_sd.h"
++
++static const char *TAG = "fpv";
++
++/* raw word: bits 0-9 I, bits 10-19 -Q, both signed 10-bit */
++static inline int w_i(uint32_t v) {
++    return (int32_t)(v << 22) >> 22;
++}
++static inline int w_q(uint32_t v) {
++    return -((int32_t)(v << 12) >> 22);
++}
++
++/* ---------- OFDM: cyclic prefix correlation ---------- */
++
++#define DEC     4    /* coarse search on 4-sample averages */
++#define LAG_MIN 6    /* coarse lags (x DEC samples); below, the filters correlate anyway */
++#define LAG_MAX 1024 /* 204.8 us at 20 MS/s */
++#define REFINE  6    /* full-rate lags searched either side of the coarse peak */
++
++static int cmp_u16(const void *a, const void *b) {
++    return (int)*(const uint16_t *)a - (int)*(const uint16_t *)b;
++}
++
++/* |sum x[i] conj(x[i+lag])| / energy, x interleaved int16 I/Q (|x| <= 512) */
++static float corr_at(const int16_t *x, unsigned m, unsigned lag, float energy) {
++    int64_t cr = 0, ci = 0;
++    const int16_t *p = x, *q = x + 2 * lag;
++    unsigned left = m - lag;
++    while (left) {
++        unsigned k = left < 1024 ? left : 1024; /* int32 cannot overflow within 1024 terms */
++        int32_t r32 = 0, i32 = 0;
++        for (unsigned i = 0; i < k; i++) {
++            int a = p[0], b = p[1], c = q[0], d = q[1];
++            r32 += a * c + b * d;
++            i32 += b * c - a * d;
++            p += 2;
++            q += 2;
++        }
++        cr += r32;
++        ci += i32;
++        left -= k;
++    }
++    float fr = (float)cr, fi = (float)ci;
++    return sqrtf(fr * fr + fi * fi) / (energy * (float)(m - lag) / (float)m);
++}
++
++void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch, fpv_ident_t *out) {
++    out->ofdm_done = true;
++    out->tu_ns = 0;
++    out->cp_x1000 = out->base_x1000 = 0;
++    unsigned m = n / DEC;
++    if (m < 3 * 64 || !fs_hz) return;
++    int16_t *x = scratch;
++    uint16_t *r = (uint16_t *)(x + 2 * m); /* r[lag], 0..LAG_MAX */
++    uint16_t *tmp = r + LAG_MAX + 1;
++    int32_t si = 0, sq = 0;
++    for (unsigned i = 0; i < m; i++) {
++        int a = 0, b = 0;
++        for (unsigned k = 0; k < DEC; k++) {
++            a += w_i(w[i * DEC + k]);
++            b += w_q(w[i * DEC + k]);
++        }
++        x[2 * i] = (int16_t)(a / DEC);
++        x[2 * i + 1] = (int16_t)(b / DEC);
++        si += x[2 * i];
++        sq += x[2 * i + 1];
++    }
++    int mi = si / (int)m, mq = sq / (int)m; /* the receiver's DC offset */
++    int64_t e = 0;
++    for (unsigned i = 0; i < m; i++) {
++        x[2 * i] = (int16_t)(x[2 * i] - mi);
++        x[2 * i + 1] = (int16_t)(x[2 * i + 1] - mq);
++        e += x[2 * i] * x[2 * i] + x[2 * i + 1] * x[2 * i + 1];
++    }
++    if (!e) return;
++    unsigned lmax = m / 3 < LAG_MAX ? m / 3 : LAG_MAX;
++    for (unsigned L = LAG_MIN; L <= lmax; L++) {
++        float c = corr_at(x, m, L, (float)e);
++        r[L] = (uint16_t)(c >= 6.5f ? 65000 : c * 10000);
++    }
++    unsigned nl = lmax - LAG_MIN + 1;
++    memcpy(tmp, r + LAG_MIN, nl * sizeof(uint16_t));
++    qsort(tmp, nl, sizeof(uint16_t), cmp_u16);
++    unsigned med = tmp[nl / 2];
++    out->base_x1000 = (uint16_t)(med / 10);
++    /* the strongest local maximum away from the shortest lags */
++    unsigned best = 0, bl = 0;
++    for (unsigned L = LAG_MIN + 2; L < lmax; L++)
++        if (r[L] >= r[L - 1] && r[L] >= r[L + 1] && r[L] > best) {
++            best = r[L];
++            bl = L;
++        }
++    unsigned coarse_ns = (unsigned)((uint64_t)bl * DEC * 1000000000ull / fs_hz);
++    ESP_LOGI(TAG, "ofdm: coarse peak %u ns r %u/10000, median %u", coarse_ns, best, med);
++    if (!bl || best < 300 || best < 4 * med || best < med + 200) return;
++    /* OFDM correlates at one lag only; a periodic signal (an FM carrier with
++     * line-rate modulation) also at multiples of its period */
++    static const uint8_t mul[] = {2, 3}; /* lag / 2, lag / 3 and lag * 2 */
++    for (unsigned i = 0; i < sizeof(mul); i++) {
++        unsigned ls[2] = {bl / mul[i], mul[i] == 2 ? bl * 2 : 0};
++        for (unsigned j = 0; j < 2; j++) {
++            unsigned L = ls[j];
++            if (L < LAG_MIN + 1 || L + 1 > lmax) continue;
++            unsigned v = r[L] > r[L - 1] ? r[L] : r[L - 1];
++            if (r[L + 1] > v) v = r[L + 1];
++            if (v * 2 >= best) {
++                ESP_LOGI(TAG, "ofdm: periodic signal (also at %u ns), not OFDM",
++                         (unsigned)((uint64_t)L * DEC * 1000000000ull / fs_hz));
++                return;
++            }
++        }
++    }
++    /* refine at the full rate: the coarse lag is only good to DEC samples */
++    unsigned nf = n;
++    float bestf = 0;
++    unsigned blf = 0;
++    for (int Lf = (int)(bl * DEC) - REFINE; Lf <= (int)(bl * DEC) + REFINE; Lf++) {
++        if (Lf <= 0 || (unsigned)Lf >= nf / 2) continue;
++        unsigned cnt = nf - (unsigned)Lf;
++        if (cnt > 8192) cnt = 8192;
++        int64_t cr = 0, cim = 0, en = 0;
++        for (unsigned i = 0; i < cnt; i++) {
++            int a = w_i(w[i]) - mi, b = w_q(w[i]) - mq;
++            int c = w_i(w[i + Lf]) - mi, d = w_q(w[i + Lf]) - mq;
++            cr += a * c + b * d;
++            cim += b * c - a * d;
++            en += a * a + b * b;
++        }
++        if (!en) continue;
++        float fr = (float)cr, fi = (float)cim;
++        float v = sqrtf(fr * fr + fi * fi) / (float)en;
++        if (v > bestf) {
++            bestf = v;
++            blf = (unsigned)Lf;
++        }
++    }
++    if (!blf) return;
++    out->tu_ns = (uint32_t)((uint64_t)blf * 1000000000ull / fs_hz);
++    out->cp_x1000 = (uint16_t)(bestf * 1000);
++}
++
++/* ---------- occupied bandwidth from an 80 MS/s snapshot ---------- */
++
++#define GRP     8 /* FFT bins per group: 625 kHz */
++#define NGRP    (CYD_NFFT / GRP)
++#define EDGE_MHZ 36 /* beyond this the anti-alias filter bends the view */
++
++static int cmp_int(const void *a, const void *b) {
++    return *(const int *)a - *(const int *)b;
++}
++
++void fpv_band_width(const uint32_t *w, unsigned n, fpv_ident_t *out) {
++    out->bw_done = true;
++    out->bw_khz = 0;
++    out->centre_khz = 0;
++    out->bw_wide = false;
++    const uint64_t *pw;
++    unsigned segs = cyd_spectrum_power(w, n, &pw);
++    if (!segs) return;
++    int lv[NGRP], srt[NGRP]; /* 1 KB of stack */
++    int g0 = NGRP / 2 - EDGE_MHZ * NGRP / 80, g1 = NGRP / 2 + EDGE_MHZ * NGRP / 80 - 1;
++    int ns = 0;
++    for (int g = 0; g < NGRP; g++) {
++        uint64_t sum = 0;
++        unsigned cnt = 0;
++        for (int k = 0; k < GRP; k++) {
++            int b = -CYD_NFFT / 2 + g * GRP + k;
++            uint64_t p = pw[(b + CYD_NFFT) % CYD_NFFT];
++            if (p) { /* the DC bin is notched to 0 */
++                sum += p;
++                cnt++;
++            }
++        }
++        lv[g] = cnt ? cyd_db4(sum / cnt / segs) : -1000;
++        if (g >= g0 && g <= g1) srt[ns++] = lv[g];
++    }
++    qsort(srt, ns, sizeof(int), cmp_int);
++    int floor = srt[ns / 5];
++    /* the peak near the cell frequency */
++    int pk = -1, pv = -100000;
++    for (int g = NGRP / 2 - 10; g < NGRP / 2 + 10; g++)
++        if (lv[g] > pv) {
++            pv = lv[g];
++            pk = g;
++        }
++    ESP_LOGI(TAG, "width: peak %d dB over floor at %+d kHz", (pv - floor) / 4, (pk - NGRP / 2) * 625 + 312);
++    if (pk < 0 || pv - floor < 6 * 4) return;
++    int thr = pv - 10 * 4;
++    if (thr < floor + 3 * 4) thr = floor + 3 * 4;
++    int lo = pk, hi = pk;
++    /* one low group is allowed (the DC notch, a null between carriers) */
++    while (lo > g0 && (lv[lo - 1] >= thr || (lo - 2 >= g0 && lv[lo - 2] >= thr))) lo--;
++    while (hi < g1 && (lv[hi + 1] >= thr || (hi + 2 <= g1 && lv[hi + 2] >= thr))) hi++;
++    out->bw_khz = (uint16_t)((hi - lo + 1) * 625);
++    out->centre_khz = (int16_t)(((lo + hi + 1) * 625) / 2 - NGRP / 2 * 625);
++    out->bw_wide = lo == g0 || hi == g1;
++}
++
++/* ---------- Wi-Fi listen ---------- */
++
++typedef struct {
++    volatile bool on;
++    uint8_t chan, best_chan;
++    uint16_t frames, strong, beacons, strong_beacons, wfb;
++    int8_t rssi, beacon_rssi;
++    char ssid[33];
++} sniff_t;
++
++static sniff_t *sn; /* PSRAM: there is no static RAM to spare */
++
++static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
++    sniff_t *s = sn;
++    if (!s || !s->on) return;
++    const wifi_promiscuous_pkt_t *p = buf;
++    unsigned len = p->rx_ctrl.sig_len;
++    int rssi = p->rx_ctrl.rssi;
++    const uint8_t *f = p->payload;
++    if (len < 24 + 4) return; /* header + FCS */
++    s->frames++;
++    if (rssi >= FPV_WIFI_STRONG_DBM) s->strong++;
++    if (rssi > s->rssi) {
++        s->rssi = (int8_t)rssi;
++        s->best_chan = s->chan;
++    }
++    unsigned ftype = (f[0] >> 2) & 3, sub = f[0] >> 4;
++    if (type == WIFI_PKT_MGMT && ftype == 0 && sub == 8) { /* beacon */
++        s->beacons++;
++        if (rssi >= FPV_WIFI_STRONG_DBM) s->strong_beacons++;
++        /* 24 header + 8 timestamp + 2 interval + 2 capabilities, then the SSID element */
++        if (len >= 38 && f[36] == 0 && f[37] <= 32 && 38u + f[37] <= len && rssi > s->beacon_rssi) {
++            s->beacon_rssi = (int8_t)rssi;
++            memcpy(s->ssid, f + 38, f[37]);
++            s->ssid[f[37]] = 0;
++        }
++    } else if (ftype == 2 && f[10] == 0x57 && f[11] == 0x42) {
++        /* wfb-ng (OpenIPC) sends data frames from the fixed address 57:42:... ("WB") */
++        s->wfb++;
++    }
++}
++
++void fpv_wifi_listen(unsigned mhz, unsigned dwell_ms, fpv_ident_t *out) {
++    out->wifi = FPV_WIFI_NO_CHANNEL;
++    out->wifi_chan = 0;
++    out->wifi_rssi = 0;
++    out->frames = out->beacons = out->wfb = 0;
++    out->ssid[0] = 0;
++    /* 20 MHz Wi-Fi channels whose band covers mhz, nearest first */
++    static const uint8_t first[] = {36, 100, 149}, last[] = {64, 144, 177};
++    uint8_t ch[2];
++    int nch = 0, dist[2];
++    for (int b = 0; b < 3; b++)
++        for (unsigned c = first[b]; c <= last[b]; c += 4) {
++            int d = abs((int)(5000 + 5 * c) - (int)mhz);
++            if (d > 10) continue;
++            if (nch < 2) {
++                ch[nch] = (uint8_t)c;
++                dist[nch++] = d;
++            }
++        }
++    if (nch == 2 && dist[1] < dist[0]) {
++        uint8_t t = ch[0];
++        ch[0] = ch[1];
++        ch[1] = t;
++    }
++    if (!nch) return;
++    if (!sn) sn = heap_caps_calloc(1, sizeof(sniff_t), MALLOC_CAP_SPIRAM);
++    if (!sn) return;
++    memset(sn, 0, sizeof(*sn));
++    sn->rssi = sn->beacon_rssi = -128;
++    wifi_band_mode_t band = WIFI_BAND_MODE_2G_ONLY;
++    esp_wifi_get_band_mode(&band);
++    if (band != WIFI_BAND_MODE_AUTO) esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
++    wifi_promiscuous_filter_t keep = {0}, filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA};
++    esp_wifi_get_promiscuous_filter(&keep);
++    esp_wifi_set_promiscuous_filter(&filt);
++    esp_wifi_set_promiscuous_rx_cb(sniff_cb);
++    esp_wifi_set_promiscuous(true);
++    for (int i = 0; i < nch; i++) {
++        esp_err_t err = esp_wifi_set_channel(ch[i], WIFI_SECOND_CHAN_NONE);
++        if (err != ESP_OK) {
++            ESP_LOGW(TAG, "wifi: channel %u: %s", ch[i], esp_err_to_name(err));
++            continue;
++        }
++        sn->chan = ch[i];
++        sn->on = true;
++        vTaskDelay(pdMS_TO_TICKS(dwell_ms));
++        sn->on = false;
++    }
++    vTaskDelay(pdMS_TO_TICKS(2)); /* let a callback in flight finish */
++    esp_wifi_set_promiscuous(false);
++    esp_wifi_set_promiscuous_rx_cb(NULL);
++    esp_wifi_set_promiscuous_filter(&keep);
++    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); /* where the receiver left it */
++    if (band != WIFI_BAND_MODE_AUTO) esp_wifi_set_band_mode(band);
++    out->frames = sn->frames;
++    out->beacons = sn->beacons;
++    out->wfb = sn->wfb;
++    out->wifi_rssi = sn->frames ? sn->rssi : 0;
++    out->wifi_chan = sn->frames ? sn->best_chan : ch[0];
++    memcpy(out->ssid, sn->ssid, sizeof(out->ssid));
++    out->wifi = sn->wfb >= 3              ? FPV_WIFI_OPENIPC
++                : sn->strong_beacons      ? FPV_WIFI_NET
++                : sn->strong >= 5         ? FPV_WIFI_DATA
++                : sn->frames              ? FPV_WIFI_WEAK
++                                          : FPV_WIFI_NONE;
++    ESP_LOGI(TAG, "wifi: %u MHz ch %u%s%u: %u frames (%u strong), %u beacons, %u wfb, best %d dBm, ssid '%s'", mhz,
++             ch[0], nch > 1 ? "+" : "", nch > 1 ? ch[1] : 0, sn->frames, sn->strong, sn->beacons, sn->wfb,
++             sn->frames ? sn->rssi : 0, sn->ssid);
++}
++
++/* ---------- text ---------- */
++
++static void append(char *buf, size_t n, const char *s) {
++    size_t l = strlen(buf);
++    if (l && l + 2 < n) {
++        buf[l++] = ',';
++        buf[l++] = ' ';
++        buf[l] = 0;
++    }
++    snprintf(buf + l, n - l, "%s", s);
++}
++
++void fpv_ident_text(const fpv_ident_t *id, char *buf, size_t n) {
++    char t[48];
++    buf[0] = 0;
++    switch (id->wifi) {
++    case FPV_WIFI_NONE: append(buf, n, "NOT WI-FI"); break;
++    case FPV_WIFI_WEAK: append(buf, n, "NOT WI-FI (WEAK WI-FI NEAR)"); break;
++    case FPV_WIFI_NET:
++        snprintf(t, sizeof(t), "WI-FI \"%s\"", id->ssid[0] ? id->ssid : "HIDDEN");
++        append(buf, n, t);
++        break;
++    case FPV_WIFI_DATA: append(buf, n, "WI-FI (NO BEACONS)"); break;
++    case FPV_WIFI_OPENIPC: append(buf, n, "OPENIPC VIDEO"); break;
++    default: break;
++    }
++    if (id->ofdm_done) {
++        if (id->tu_ns) {
++            snprintf(t, sizeof(t), "OFDM %u.%uUS", (unsigned)(id->tu_ns / 1000), (unsigned)(id->tu_ns % 1000 / 100));
++            append(buf, n, t);
++        } else {
++            append(buf, n, "NO OFDM");
++        }
++    }
++    if (id->bw_done && id->bw_khz) {
++        snprintf(t, sizeof(t), "%s%uMHZ", id->bw_wide ? ">" : "", (unsigned)((id->bw_khz + 500) / 1000));
++        append(buf, n, t);
++    }
++}
++
++uint16_t fpv_ident_detail1(const fpv_ident_t *id) {
++    unsigned bw = id->bw_done ? (id->bw_khz + 500) / 1000 : 0;
++    if (bw > 255) bw = 255;
++    return (uint16_t)(bw | (unsigned)id->wifi << 8);
++}
++
++uint16_t fpv_ident_detail2(const fpv_ident_t *id) {
++    uint32_t t = (id->tu_ns + 50) / 100;
++    return (uint16_t)(t > 65535 ? 65535 : t);
++}
++
++/* ---------- SigMF on the SD card ---------- */
++
++#define IQ_DIR "/sd/iq"
++
++bool fpv_iq_ready(void) {
++    static int64_t retry_us;
++    int64_t now = esp_timer_get_time();
++    if (now < retry_us) return false;
++    if (sd_card_ready()) return true;
++    retry_us = now + 30000000; /* no card: try again in 30 s */
++    return false;
++}
++
++static FILE *iq_open(const char *name, const char *ext, const char *mode) {
++    if (mkdir(IQ_DIR, 0775) != 0 && errno != EEXIST) return NULL;
++    char path[96];
++    snprintf(path, sizeof(path), IQ_DIR "/%s.%s", name, ext);
++    return fopen(path, mode);
++}
++
++bool fpv_iq_data(const char *name, const uint32_t *w, unsigned n) {
++    FILE *f = iq_open(name, "sigmf-data", "wb");
++    if (!f) {
++        ESP_LOGW(TAG, "iq: cannot create %s", name);
++        return false;
++    }
++    setvbuf(f, NULL, _IONBF, 0);
++    enum { CHUNK = 1024 };
++    int16_t *buf = heap_caps_malloc(CHUNK * 4, MALLOC_CAP_SPIRAM);
++    bool ok = buf != NULL;
++    for (unsigned i = 0; ok && i < n; i += CHUNK) {
++        unsigned k = n - i < CHUNK ? n - i : CHUNK;
++        for (unsigned j = 0; j < k; j++) {
++            buf[2 * j] = (int16_t)w_i(w[i + j]);
++            buf[2 * j + 1] = (int16_t)w_q(w[i + j]);
++        }
++        ok = fwrite(buf, 4, k, f) == k;
++    }
++    free(buf);
++    ok = fclose(f) == 0 && ok;
++    if (!ok) ESP_LOGW(TAG, "iq: write %s failed", name);
++    return ok;
++}
++
++/* JSON string body: quotes, backslashes and anything outside printable ASCII
++ * become safe characters */
++static void json_str(char *out, size_t n, const char *s) {
++    size_t o = 0;
++    for (; *s && o + 7 < n; s++) {
++        unsigned char c = (unsigned char)*s;
++        if (c == '"' || c == '\\') {
++            out[o++] = '\\';
++            out[o++] = (char)c;
++        } else if (c < 0x20 || c >= 0x7f) {
++            out[o++] = '?';
++        } else {
++            out[o++] = (char)c;
++        }
++    }
++    out[o] = 0;
++}
++
++static void e7(char *b, size_t n, int32_t v) {
++    long long a = v < 0 ? -(long long)v : v;
++    snprintf(b, n, "%s%lld.%07lld", v < 0 ? "-" : "", a / 10000000, a % 10000000);
++}
++
++bool fpv_iq_meta(const fpv_iq_info_t *in, const fpv_ident_t *id) {
++    size_t cap = 2048, l = 0;
++    char *j = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
++    if (!j) return false;
++#define P(...) l += (size_t)snprintf(j + l, l < cap ? cap - l : 0, __VA_ARGS__)
++    char desc[160], ssid[72], vt[96];
++    fpv_ident_text(id, vt, sizeof(vt));
++    snprintf(desc, sizeof(desc), "%s %u MHz %s: %s", in->cell ? in->cell : "-", in->mhz, in->cls ? in->cls : "", vt);
++    char d2[200];
++    json_str(d2, sizeof(d2), desc);
++    P("{\n  \"global\": {\n");
++    P("    \"core:datatype\": \"ci16_le\",\n");
++    P("    \"core:sample_rate\": %u,\n", in->rate_hz);
++    P("    \"core:version\": \"1.0.0\",\n");
++    P("    \"core:hw\": \"ESP32-C5 receive path (ESP-SDR), 10-bit I/Q in int16\",\n");
++    P("    \"core:recorder\": \"ESP-SDR CYD %s FPV VIDEO\",\n", FW_VERSION);
++    P("    \"core:description\": \"%s\",\n", d2);
++    P("    \"core:extensions\": [{\"name\": \"espsdr\", \"version\": \"1.0.0\", \"optional\": true}],\n");
++    gps_fix_t fx;
++    if (gps_get(&fx) && fx.valid) {
++        char la[24], lo[24];
++        e7(la, sizeof(la), fx.lat_e7);
++        e7(lo, sizeof(lo), fx.lon_e7);
++        P("    \"core:geolocation\": {\"type\": \"Point\", \"coordinates\": [%s, %s, %d]},\n", lo, la, fx.alt_m);
++        P("    \"espsdr:position_accuracy_m\": %u.%u,\n", fx.hacc_dm / 10, fx.hacc_dm % 10);
++        P("    \"espsdr:position_age_s\": %u,\n", (unsigned)(fx.age_ms / 1000));
++    }
++    if (in->cell) P("    \"espsdr:cell\": \"%s\",\n", in->cell);
++    if (in->cls) P("    \"espsdr:class\": \"%s\",\n", in->cls);
++    P("    \"espsdr:level_db\": %d,\n", in->level_db);
++    P("    \"espsdr:filter_mhz\": %u,\n", in->filter_mhz);
++    P("    \"espsdr:simulator\": %s,\n", in->sim ? "true" : "false");
++    json_str(ssid, sizeof(ssid), id->ssid);
++    P("    \"espsdr:ident\": {\"verdict\": \"%s\", \"ofdm_tu_ns\": %u, \"ofdm_cp_corr\": %u.%03u, "
++      "\"ofdm_median_corr\": %u.%03u, \"bw_khz\": %u, \"bw_at_least\": %s, \"centre_offset_khz\": %d, "
++      "\"wifi\": %u, \"wifi_channel\": %u, \"wifi_rssi_dbm\": %d, \"wifi_frames\": %u, \"wifi_beacons\": %u, "
++      "\"wfb_frames\": %u, \"ssid\": \"%s\"}\n",
++      vt, (unsigned)id->tu_ns, id->cp_x1000 / 1000, id->cp_x1000 % 1000, id->base_x1000 / 1000,
++      id->base_x1000 % 1000, id->bw_khz, id->bw_wide ? "true" : "false", id->centre_khz, id->wifi, id->wifi_chan,
++      id->wifi_rssi, id->frames, id->beacons, id->wfb, ssid);
++    P("  },\n  \"captures\": [{\"core:sample_start\": 0, \"core:frequency\": %u000000", in->mhz);
++    if (in->utc) {
++        time_t t = (time_t)in->utc;
++        struct tm tm;
++        gmtime_r(&t, &tm);
++        P(", \"core:datetime\": \"%04d-%02d-%02dT%02d:%02d:%02dZ\"", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++          tm.tm_hour, tm.tm_min, tm.tm_sec);
++    }
++    P("}],\n  \"annotations\": []\n}\n");
++#undef P
++    bool ok = l < cap;
++    FILE *f = ok ? iq_open(in->name, "sigmf-meta", "w") : NULL;
++    if (f) {
++        ok = fwrite(j, 1, l, f) == l;
++        ok = fclose(f) == 0 && ok;
++    } else {
++        ok = false;
++    }
++    free(j);
++    if (!ok) ESP_LOGW(TAG, "iq: meta %s failed", in->name);
++    return ok;
++}
+diff --git a/main/cyd/fpv_ident.h b/main/cyd/fpv_ident.h
+new file mode 100644
+index 0000000..198c35b
+--- /dev/null
++++ b/main/cyd/fpv_ident.h
+@@ -0,0 +1,80 @@
++/* What is a "DIGITAL?" channel? Three checks for a continuous wideband signal:
++ *
++ *   OFDM   in a 20 MS/s snapshot: OFDM symbols start with a copy of their own
++ *          end (the cyclic prefix), so the signal correlates with itself one
++ *          useful-symbol length later. The lag says which family (3.2 us =
++ *          Wi-Fi 802.11a/n/ac). Noise and the receiver's own hiss never do.
++ *   width  in an 80 MS/s snapshot: the -10 dB occupied bandwidth and centre.
++ *   Wi-Fi  the chip's own Wi-Fi receiver listens on the 20 MHz Wi-Fi channel(s)
++ *          over the cell: router beacons (with the network name), other
++ *          Wi-Fi frames, or OpenIPC / wfb-ng video frames.
++ *
++ * Plus saving raw snapshots to the SD card as SigMF (ci16_le), for a closer
++ * look on a PC (tools/fpv_iq_report.py). */
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum {
++    FPV_WIFI_UNCHECKED = 0,
++    FPV_WIFI_NONE = 1,    /* listened: no Wi-Fi frames at all */
++    FPV_WIFI_WEAK = 2,    /* only weak Wi-Fi frames (another, distant network) */
++    FPV_WIFI_NET = 3,     /* strong beacons: a Wi-Fi network (ssid) */
++    FPV_WIFI_DATA = 4,    /* strong Wi-Fi frames, no beacons */
++    FPV_WIFI_OPENIPC = 5, /* wfb-ng frames: OpenIPC digital FPV video */
++    FPV_WIFI_NO_CHANNEL = 6, /* no Wi-Fi channel covers this frequency */
++};
++
++typedef struct {
++    /* OFDM test (20 MS/s) */
++    bool ofdm_done;
++    uint32_t tu_ns;      /* useful symbol length, 0 = no OFDM found */
++    uint16_t cp_x1000;   /* correlation at that lag */
++    uint16_t base_x1000; /* median correlation over all lags: the test's noise */
++    /* occupied bandwidth (80 MS/s) */
++    bool bw_done;
++    uint16_t bw_khz;     /* -10 dB width, 0 = no clear signal */
++    int16_t centre_khz;  /* signal centre against the cell frequency */
++    bool bw_wide;        /* reaches the edge of the view: at least bw_khz */
++    /* Wi-Fi listen */
++    uint8_t wifi;        /* FPV_WIFI_* */
++    uint8_t wifi_chan;   /* channel of the strongest frame */
++    int8_t wifi_rssi;    /* strongest frame, dBm (0 = none) */
++    uint16_t frames, beacons, wfb;
++    char ssid[33];       /* strongest beacon's network name */
++} fpv_ident_t;
++
++/* Frames weaker than this do not make a channel "Wi-Fi". */
++#define FPV_WIFI_STRONG_DBM (-80)
++
++/* scratch: at least 20 KB (the plugin's sdr_scratch() between captures) */
++void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch, fpv_ident_t *out);
++/* w: an 80 MS/s snapshot tuned to the cell */
++void fpv_band_width(const uint32_t *w, unsigned n, fpv_ident_t *out);
++/* Listen with the Wi-Fi receiver on the channels covering mhz, dwell_ms each.
++ * The caller must have handed the radio back first (sdr_release()). */
++void fpv_wifi_listen(unsigned mhz, unsigned dwell_ms, fpv_ident_t *out);
++
++/* Short verdict for the screen and logs, e.g. "NOT WI-FI, OFDM 66.7US, 18MHZ" */
++void fpv_ident_text(const fpv_ident_t *id, char *buf, size_t n);
++/* Hit detail fields (docs/ble-gps-protocol.md, class 4) */
++uint16_t fpv_ident_detail1(const fpv_ident_t *id);
++uint16_t fpv_ident_detail2(const fpv_ident_t *id);
++
++/* SigMF on the SD card, under /sd/iq. Data first (one call per snapshot),
++ * then the metadata once the identification is complete. The display bus
++ * must be idle. */
++bool fpv_iq_data(const char *name, const uint32_t *w, unsigned n);
++typedef struct {
++    const char *name;    /* file name without extension */
++    unsigned rate_hz, mhz, n, filter_mhz;
++    uint32_t utc;        /* capture time, Unix s; 0 = unknown */
++    const char *cell;    /* "A4", or NULL */
++    const char *cls;     /* "DIGITAL" ... */
++    int level_db;        /* over the noise floor */
++    bool sim;
++} fpv_iq_info_t;
++bool fpv_iq_meta(const fpv_iq_info_t *info, const fpv_ident_t *id);
++/* SD card usable (mounted now, or a retry is due); false while it is missing. */
++bool fpv_iq_ready(void);
 diff --git a/main/cyd/plug_fpv.c b/main/cyd/plug_fpv.c
 new file mode 100644
-index 0000000..ac6788a
+index 0000000..728eaee
 --- /dev/null
 +++ b/main/cyd/plug_fpv.c
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,1125 @@
 +/* FPV VIDEO: find analog 5.8 GHz video transmitters, tell PAL from NTSC and
 + * rebuild their picture.
 + *
@@ -4641,6 +5336,11 @@ index 0000000..ac6788a
 + * dozen lines of every snapshot into the picture by capture time (see
 + * fpv_dsp.c). SCOPE shows the demodulated signal of two lines instead.
 + *
++ * A strong DIGITAL? cell is then identified (fpv_ident.c): two more 20 MS/s
++ * snapshots for the OFDM test, an 80 MS/s one for the bandwidth, and a short
++ * listen with the Wi-Fi receiver. Router channels become WIFI and send no hit;
++ * the snapshots go to the SD card as SigMF for a closer look on a PC.
++ *
 + * SIM adds a simulated PAL transmitter on R1 (5658 MHz) to the real captures,
 + * so the whole path can be seen working without a transmitter. */
 +#include <stdio.h>
@@ -4655,6 +5355,7 @@ index 0000000..ac6788a
 +#include "cyd_ble.h"
 +#include "cyd_plugin.h"
 +#include "fpv_dsp.h"
++#include "fpv_ident.h"
 +
 +static const char *TAG = "fpv";
 +
@@ -4683,11 +5384,17 @@ index 0000000..ac6788a
 +#define CAND_DB     6 /* verify channels this far above the floor */
 +#define VERIFY_MAX  3 /* per sweep */
 +
++#define IDENT_EVERY_MS 60000 /* identify a cell again after this */
++#define IDENT_NEAR_MHZ 8     /* cells this close share one identification */
++#define IDENT_SNAPS_20M 3    /* OFDM tests (the verify snapshot is the first) */
++#define IDENT_FILES (IDENT_SNAPS_20M + 1)
++#define WIFI_DWELL_MS 300    /* per Wi-Fi channel; beacons come every ~100 ms */
++
 +#define SIM_MHZ 5658
 +#define SIM_NAME "R1"
 +
-+enum { CL_NONE, CL_QUIET, CL_VIDEO, CL_FM, CL_DIGITAL, CL_BURSTY };
-+static const char *class_names[] = {"", "QUIET", "VIDEO", "FM", "DIGITAL?", "BURSTY"};
++enum { CL_NONE, CL_QUIET, CL_VIDEO, CL_FM, CL_DIGITAL, CL_BURSTY, CL_WIFI };
++static const char *class_names[] = {"", "QUIET", "VIDEO", "FM", "DIGITAL?", "BURSTY", "WIFI"};
 +
 +typedef struct {
 +    uint8_t cls;      /* HIT_* last sent, 0 = none */
@@ -4701,6 +5408,10 @@ index 0000000..ac6788a
 +    uint8_t cls, std, fails;
 +    int64_t verified_ms;
 +    int env, duty;
++    /* identification of a DIGITAL? signal (0 = never) */
++    int64_t ident_ms;
++    fpv_ident_t id;
++    uint8_t id_files; /* snapshots saved to the SD card */
 +} chres_t;
 +
 +/* ---------- layout ---------- */
@@ -4720,7 +5431,7 @@ index 0000000..ac6788a
 +#define PIC_Y0   40
 +#define DB_RANGE 30 /* dB of colour scale above the floor */
 +
-+enum { ID_TABLE = 1, ID_BTN = 10, ID_PIC = 30 };
++enum { ID_TABLE = 1, ID_BTN = 10, ID_PIC = 30, ID_INFO_WATCH = 40, ID_INFO_CLOSE = 41 };
 +
 +typedef enum { M_SCAN, M_WATCH } mode_t;
 +
@@ -4740,6 +5451,19 @@ index 0000000..ac6788a
 +    int64_t sweep_t0_ms;
 +    uint32_t sweep_ms;
 +    unsigned sweeps;
++    /* identification in progress */
++    bool id_on;
++    int id_r, id_k, id_step, id_level_db, id_nfiles;
++    unsigned id_mhz;
++    uint16_t id_seq;
++    fpv_ident_t id;
++    struct {
++        char name[40];
++        unsigned rate, filter;
++        uint32_t utc;
++    } id_file[IDENT_FILES];
++    /* details panel of a cell, -1 = closed */
++    int info_r, info_k;
 +    /* watch */
 +    int wr, wc; /* watched cell */
 +    int fine;   /* MHz added to the channel frequency */
@@ -4806,6 +5530,8 @@ index 0000000..ac6788a
 +    st->step = 0;
 +    st->nverify = st->iverify = 0;
 +    st->sweep_t0_ms = ui_now_ms();
++    st->id_on = false;
++    st->info_r = -1;
 +    return true;
 +}
 +
@@ -4928,7 +5654,7 @@ index 0000000..ac6788a
 + * after 60 s, or 6 dB stronger than when last sent (at most every 10 s). FM
 + * and digital-looking cells need 12 dB over the floor. */
 +static void maybe_hit(int r, int k, const chres_t *e, unsigned lock_pct) {
-+    if (e->cls != CL_VIDEO && e->cls != CL_FM && e->cls != CL_DIGITAL) return;
++    if (e->cls != CL_VIDEO && e->cls != CL_FM && e->cls != CL_DIGITAL) return; /* not WIFI */
 +    hitmem_t *m = &st->hm[r][k];
 +    int64_t t = ui_now_ms();
 +    uint8_t hc = e->cls == CL_VIDEO ? (e->std == FPV_STD_NTSC ? HIT_NTSC : HIT_PAL)
@@ -4948,6 +5674,10 @@ index 0000000..ac6788a
 +    ble_hit_t h = {.source = HIT_SRC_FPV | (st->sim ? HIT_SIM : 0), .cls = hc, .mhz = chan_mhz[r][k],
 +                   .band = row_names[r], .chan = (uint8_t)(k + 1), .level_db = (int8_t)(db > 127 ? 127 : db),
 +                   .detail1 = (uint16_t)lock_pct};
++    if (hc == HIT_DIGITAL) {
++        h.detail1 = fpv_ident_detail1(&e->id);
++        h.detail2 = fpv_ident_detail2(&e->id);
++    }
 +    ble_hit(&h);
 +    static const char *hn[] = {"", "PAL", "NTSC", "FM", "DIGITAL", "BURSTS", "RADAR"};
 +    char pos[64], line[128];
@@ -4957,6 +5687,123 @@ index 0000000..ac6788a
 +             chan_mhz[r][k], hn[hc], db, lock_pct, st->sim ? ",sim" : "");
 +    ESP_LOGI(TAG, "hit %s", line);
 +    ui_log_append("fpv_hits.csv", line);
++}
++
++/* ---------- identification of DIGITAL? cells ---------- */
++
++static void ident_save(const uint32_t *w, const plug_capture_t *c) {
++    if (st->id_nfiles >= IDENT_FILES || !fpv_iq_ready()) return;
++    char nm[3];
++    cell_name(st->id_r, st->id_k, nm);
++    unsigned rate = rate_hz(c->rate);
++    char *name = st->id_file[st->id_nfiles].name;
++    snprintf(name, sizeof(st->id_file[0].name), "b%05u_%04u_%s_%u_%uM_%d", ble_boot_number(), st->id_seq, nm, c->mhz,
++             rate / 1000000, st->id_nfiles + 1);
++    if (!fpv_iq_data(name, w, c->n)) return;
++    st->id_file[st->id_nfiles].rate = rate;
++    st->id_file[st->id_nfiles].filter = c->bw_mhz;
++    st->id_file[st->id_nfiles].utc = gps_utc_now();
++    st->id_nfiles++;
++}
++
++/* the metadata of the saved snapshots, now that the verdict is known */
++static void ident_metas(void) {
++    char nm[3];
++    cell_name(st->id_r, st->id_k, nm);
++    for (int i = 0; i < st->id_nfiles; i++) {
++        fpv_iq_info_t in = {.name = st->id_file[i].name, .rate_hz = st->id_file[i].rate, .mhz = st->id_mhz,
++                            .n = SDR_MAX_SAMPLES, .filter_mhz = st->id_file[i].filter, .utc = st->id_file[i].utc,
++                            .cell = nm, .cls = "DIGITAL?", .level_db = st->id_level_db, .sim = st->sim};
++        fpv_iq_meta(&in, &st->id);
++    }
++}
++
++static void ident_abort(void) {
++    if (!st->id_on) return;
++    st->id_on = false;
++    ident_metas();
++}
++
++/* A DIGITAL? cell worth a hit: true when its hit must wait for an
++ * identification (started now, or another one is running); false when a
++ * fresh result is at hand (in e->id). */
++static bool ident_needed(int r, int k, const uint32_t *w, const plug_capture_t *c) {
++    chres_t *e = &st->res[r][k];
++    int64_t t = ui_now_ms();
++    if (e->ident_ms && t - e->ident_ms < IDENT_EVERY_MS) return false;
++    /* one wide signal makes neighbouring cells DIGITAL? too: share the result */
++    for (int i = 0; i < NCH; i++) {
++        chres_t *o = &st->res[i / COLS][i % COLS];
++        if (o == e || !o->ident_ms || t - o->ident_ms >= IDENT_EVERY_MS) continue;
++        if (abs((int)chan_mhz[i / COLS][i % COLS] - (int)c->mhz) > IDENT_NEAR_MHZ) continue;
++        e->id = o->id;
++        e->ident_ms = o->ident_ms;
++        e->id_files = 0;
++        return false;
++    }
++    if (st->id_on) return true; /* next verify */
++    st->id_on = true;
++    st->id_r = r;
++    st->id_k = k;
++    st->id_mhz = c->mhz;
++    st->id_step = 1;
++    st->id_seq++;
++    st->id_nfiles = 0;
++    st->id_level_db = (e->level_q4 - st->floor_q4) / 4;
++    memset(&st->id, 0, sizeof(st->id));
++    fpv_ofdm_scan(w, c->n, rate_hz(c->rate), sdr_scratch(), &st->id);
++    ident_save(w, c);
++    return true;
++}
++
++static void ident_finish(void) {
++    sdr_release(); /* the Wi-Fi receiver needs the radio in its normal mode */
++    fpv_wifi_listen(st->id_mhz, WIFI_DWELL_MS, &st->id);
++    st->id_on = false;
++    chres_t *e = &st->res[st->id_r][st->id_k];
++    e->id = st->id;
++    e->ident_ms = ui_now_ms();
++    e->id_files = (uint8_t)st->id_nfiles;
++    if (e->cls == CL_DIGITAL && (st->id.wifi == FPV_WIFI_NET || st->id.wifi == FPV_WIFI_DATA)) e->cls = CL_WIFI;
++    ident_metas();
++    char vt[96], pos[64], ssid[40], line[256], nm[3];
++    fpv_ident_text(&st->id, vt, sizeof(vt));
++    cell_name(st->id_r, st->id_k, nm);
++    ESP_LOGI(TAG, "ident %s %u MHz: %s (%d files)", nm, st->id_mhz, vt, st->id_nfiles);
++    ble_pos_csv(pos, sizeof(pos));
++    int j = 0;
++    for (const char *p = st->id.ssid; *p && j < (int)sizeof(ssid) - 1; p++)
++        ssid[j++] = (*p == ',' || *p < 0x20 || *p > 0x7e) ? '_' : *p;
++    ssid[j] = 0;
++    /* uptime s, utc, lat, lon, acc m, cell, MHz, dB over floor, wifi verdict, ssid, rssi, frames, beacons,
++     * wfb frames, bandwidth kHz, at least, centre kHz, OFDM symbol ns, cp corr x1000, median x1000, files, sim */
++    snprintf(line, sizeof(line), "%lld,%s,%s,%u,%d,%u,%s,%d,%u,%u,%u,%u,%d,%d,%u,%u,%u,%d%s",
++             (long long)(ui_now_ms() / 1000), pos, nm, st->id_mhz, st->id_level_db, st->id.wifi, ssid,
++             st->id.wifi_rssi, st->id.frames, st->id.beacons, st->id.wfb, st->id.bw_khz, st->id.bw_wide,
++             st->id.centre_khz, (unsigned)st->id.tu_ns, st->id.cp_x1000, st->id.base_x1000, st->id_nfiles,
++             st->sim ? ",sim" : "");
++    ui_log_append("fpv_ident.csv", line);
++    if (e->cls == CL_DIGITAL) maybe_hit(st->id_r, st->id_k, e, 0);
++}
++
++static void ident_process(const uint32_t *w, const plug_capture_t *c) {
++    if (w) {
++        if (st->id_step < IDENT_SNAPS_20M) {
++            fpv_ident_t t = st->id;
++            fpv_ofdm_scan(w, c->n, rate_hz(c->rate), sdr_scratch(), &t);
++            /* keep the clearest OFDM result of the snapshots */
++            if (t.tu_ns && (!st->id.tu_ns || t.cp_x1000 > st->id.cp_x1000)) {
++                st->id.tu_ns = t.tu_ns;
++                st->id.cp_x1000 = t.cp_x1000;
++            }
++            if (!st->id.tu_ns && t.base_x1000 > st->id.base_x1000) st->id.base_x1000 = t.base_x1000;
++            st->id.ofdm_done = true;
++        } else {
++            fpv_band_width(w, c->n, &st->id);
++        }
++        ident_save(w, c);
++    }
++    if (++st->id_step > IDENT_SNAPS_20M) ident_finish();
 +}
 +
 +static void verify_process(const uint32_t *w, const plug_capture_t *c) {
@@ -4996,6 +5843,10 @@ index 0000000..ac6788a
 +            e->env = a.env_x100;
 +            e->duty = a.duty_pct;
 +            e->verified_ms = t0;
++            if (cls == CL_DIGITAL && e->level_q4 >= st->floor_q4 + 12 * 4) {
++                if (ident_needed(r, k, w, c)) continue; /* the hit follows the identification */
++                if (e->id.wifi == FPV_WIFI_NET || e->id.wifi == FPV_WIFI_DATA) e->cls = CL_WIFI;
++            }
 +            maybe_hit(r, k, e, a.expected ? (unsigned)(a.matched * 100 / a.expected) : 0);
 +        }
 +    ESP_LOGI(TAG, "verify %u MHz: %s%s carrier %+d kHz env %d duty %d edges %d matched %d/%d", c->mhz,
@@ -5006,6 +5857,8 @@ index 0000000..ac6788a
 +/* ---------- watch ---------- */
 +
 +static void watch_enter(int r, int k) {
++    ident_abort();
++    st->info_r = -1;
 +    st->mode = M_WATCH;
 +    st->wr = r;
 +    st->wc = k;
@@ -5108,6 +5961,18 @@ index 0000000..ac6788a
 +        c->n = SDR_MAX_SAMPLES;
 +        return true;
 +    }
++    if (st->id_on) {
++        c->mhz = st->id_mhz;
++        c->n = SDR_MAX_SAMPLES;
++        if (st->id_step < IDENT_SNAPS_20M) {
++            c->rate = SDR_RATE_20M;
++            c->bw_mhz = 24;
++        } else {
++            c->rate = SDR_RATE_80M;
++            c->bw_mhz = 0;
++        }
++        return true;
++    }
 +    if (st->iverify < st->nverify) {
 +        c->mhz = st->verify_q[st->iverify];
 +        c->rate = SDR_RATE_20M;
@@ -5132,6 +5997,10 @@ index 0000000..ac6788a
 +    }
 +    if (st->mode == M_WATCH) {
 +        if (w) watch_process(w, c, t0_ps);
++        return;
++    }
++    if (st->id_on) {
++        ident_process(w, c);
 +        return;
 +    }
 +    if (st->iverify < st->nverify) {
@@ -5162,6 +6031,7 @@ index 0000000..ac6788a
 +    case CL_FM: return ui_rgb(80, 220, 255);
 +    case CL_DIGITAL: return ui_rgb(230, 110, 255);
 +    case CL_BURSTY: return ui_rgb(150, 150, 150);
++    case CL_WIFI: return ui_rgb(110, 150, 255);
 +    default: return ui_col.dim;
 +    }
 +}
@@ -5189,6 +6059,11 @@ index 0000000..ac6788a
 +        snprintf(b, sizeof(b), "VIDEO %s %u %s - TAP IT", nm, chan_mhz[vr][vk],
 +                 st->res[vr][vk].std == FPV_STD_NTSC ? "NTSC" : "PAL");
 +        ui_text(4, HEAD_Y, 1, class_colour(CL_VIDEO), b);
++    } else if (st->id_on) {
++        char nm[3];
++        cell_name(st->id_r, st->id_k, nm);
++        snprintf(b, sizeof(b), "IDENTIFYING %s %u: DIGITAL?", nm, st->id_mhz);
++        ui_text(4, HEAD_Y, 1, class_colour(CL_DIGITAL), b);
 +    } else if (!st->floor_valid) {
 +        ui_text(4, HEAD_Y, 1, ui_col.dim, "FIRST SWEEP...");
 +    } else {
@@ -5209,10 +6084,12 @@ index 0000000..ac6788a
 +        for (int k = 0; k < COLS; k++) {
 +            const chres_t *e = &st->res[r][k];
 +            int x = TAB_X0 + k * TAB_COL, y = TAB_Y0 + r * TAB_ROW;
-+            if (e->cls == CL_VIDEO || e->cls == CL_FM || e->cls == CL_DIGITAL || e->cls == CL_BURSTY) {
-+                const char *t = e->cls == CL_VIDEO ? (e->std == FPV_STD_NTSC ? "NTSC" : "PAL")
-+                                : e->cls == CL_FM  ? "FM"
-+                                : e->cls == CL_DIGITAL ? "DIG"
++            if (e->cls == CL_VIDEO || e->cls == CL_FM || e->cls == CL_DIGITAL || e->cls == CL_BURSTY ||
++                e->cls == CL_WIFI) {
++                const char *t = e->cls == CL_VIDEO     ? (e->std == FPV_STD_NTSC ? "NTSC" : "PAL")
++                                : e->cls == CL_FM      ? "FM"
++                                : e->cls == CL_DIGITAL ? (e->ident_ms && e->id.wifi == FPV_WIFI_OPENIPC ? "IPC" : "DIG")
++                                : e->cls == CL_WIFI    ? "WIFI"
 +                                                       : "PKT";
 +                ui_text_center(x + TAB_COL / 2, y + 6, 1, class_colour(e->cls), t);
 +            } else {
@@ -5239,6 +6116,7 @@ index 0000000..ac6788a
 +        {CL_FM, "FM", "STEADY CARRIER, NO VIDEO SYNC"},
 +        {CL_DIGITAL, "DIG", "CONTINUOUS WIDEBAND: DIGITAL?"},
 +        {CL_BURSTY, "PKT", "BURSTS: WI-FI OR OTHER PACKETS"},
++        {CL_WIFI, "WIFI", "CONTINUOUS, BUT WI-FI FRAMES HEARD"},
 +    };
 +    int y = 42;
 +    ui_text(18, y, 1, ui_col.accent, "CELL COLOUR = LEVEL ABOVE THE NOISE");
@@ -5250,9 +6128,85 @@ index 0000000..ac6788a
 +    ui_text(18, y, 1, ui_col.peak, "5885");
 +    ui_text(80, y, 1, ui_col.text, "ABOVE 5850 MHZ: UNTESTED ON C5");
 +    y += 18;
-+    ui_text(18, y, 1, ui_col.dim, "TAP A CHANNEL TO WATCH IT. SIM ADDS A");
-+    ui_text(18, y + 10, 1, ui_col.dim, "TEST TRANSMITTER ON R1 5658 (PAL).");
-+    ui_text(18, y + 26, 1, ui_col.dim, "TAP TO CLOSE");
++    ui_text(18, y, 1, ui_col.dim, "TAP A CHANNEL TO WATCH IT, DIG/WIFI FOR");
++    ui_text(18, y + 10, 1, ui_col.dim, "DETAILS. SIM: TEST VTX ON R1 5658 (PAL).");
++    ui_text(18, y + 24, 1, ui_col.dim, "TAP TO CLOSE");
++}
++
++/* What the identification of a DIGITAL?/WIFI cell found. */
++static void build_info(void) {
++    const chres_t *e = &st->res[st->info_r][st->info_k];
++    const fpv_ident_t *id = &e->id;
++    char b[64], nm[3];
++    int x = 16, y = 40;
++    ui_rect(8, 34, UI_W - 8, BTN_Y0 - 4, ui_col.panel, true, ui_col.border);
++    cell_name(st->info_r, st->info_k, nm);
++    snprintf(b, sizeof(b), "%s %u MHZ  %s  %+d DB", nm, chan_mhz[st->info_r][st->info_k], class_names[e->cls],
++             st->floor_valid ? (e->level_q4 - st->floor_q4) / 4 : 0);
++    ui_text(x, y, 1, class_colour(e->cls), b);
++    y += 14;
++    if (!e->ident_ms) {
++        ui_text(x, y, 1, ui_col.dim, "NOT IDENTIFIED YET (NEEDS 12 DB)");
++    } else {
++        snprintf(b, sizeof(b), "CHECKED %u S AGO", (unsigned)((ui_now_ms() - e->ident_ms) / 1000));
++        ui_text(x, y, 1, ui_col.dim, b);
++        y += 14;
++        switch (id->wifi) {
++        case FPV_WIFI_NONE: snprintf(b, sizeof(b), "WI-FI: NOTHING HEARD ON CH %u", id->wifi_chan); break;
++        case FPV_WIFI_WEAK: snprintf(b, sizeof(b), "WI-FI: ONLY WEAK FRAMES (%d DBM)", id->wifi_rssi); break;
++        case FPV_WIFI_NET:
++            snprintf(b, sizeof(b), "WI-FI NETWORK \"%.22s\"", id->ssid[0] ? id->ssid : "HIDDEN");
++            break;
++        case FPV_WIFI_DATA: snprintf(b, sizeof(b), "WI-FI FRAMES, NO BEACONS (%d DBM)", id->wifi_rssi); break;
++        case FPV_WIFI_OPENIPC: snprintf(b, sizeof(b), "OPENIPC (WFB-NG) FRAMES: %u", id->wfb); break;
++        case FPV_WIFI_NO_CHANNEL: snprintf(b, sizeof(b), "WI-FI: NO WI-FI CHANNEL HERE"); break;
++        default: snprintf(b, sizeof(b), "WI-FI: NOT CHECKED"); break;
++        }
++        ui_text(x, y, 1, ui_col.text, b);
++        y += 12;
++        if (id->frames) {
++            snprintf(b, sizeof(b), "  %u FRAMES, %u BEACONS, BEST %d DBM CH %u", id->frames, id->beacons,
++                     id->wifi_rssi, id->wifi_chan);
++            ui_text(x, y, 1, ui_col.dim, b);
++            y += 12;
++        }
++        if (id->tu_ns)
++            snprintf(b, sizeof(b), "OFDM: SYMBOL %u.%u US (CP CORR %u.%02u)", (unsigned)(id->tu_ns / 1000),
++                     (unsigned)(id->tu_ns % 1000 / 100), id->cp_x1000 / 1000, id->cp_x1000 % 1000 / 10);
++        else
++            snprintf(b, sizeof(b), "OFDM: NOT FOUND");
++        ui_text(x, y + 2, 1, ui_col.text, b);
++        y += 14;
++        if (id->bw_khz)
++            snprintf(b, sizeof(b), "WIDTH: %s%u.%u MHZ, CENTRE %c%d.%d MHZ", id->bw_wide ? ">" : "", id->bw_khz / 1000,
++                     id->bw_khz % 1000 / 100, id->centre_khz < 0 ? '-' : '+', abs(id->centre_khz) / 1000,
++                     abs(id->centre_khz) % 1000 / 100);
++        else
++            snprintf(b, sizeof(b), "WIDTH: NO CLEAR SIGNAL IN 80 MHZ VIEW");
++        ui_text(x, y, 1, ui_col.text, b);
++        y += 16;
++        const char *g;
++        if (id->wifi == FPV_WIFI_OPENIPC)
++            g = "OPENIPC DIGITAL FPV VIDEO";
++        else if (id->wifi == FPV_WIFI_NET || id->wifi == FPV_WIFI_DATA)
++            g = "WI-FI TRAFFIC, NOT FPV VIDEO";
++        else if (id->tu_ns > 3100 && id->tu_ns < 3300)
++            g = "WI-FI-LIKE OFDM, NO FRAMES DECODED";
++        else if (id->tu_ns)
++            g = "NON-WI-FI OFDM LINK (DIGITAL)";
++        else
++            g = "NOT WI-FI, NO OFDM FOUND";
++        snprintf(b, sizeof(b), "LIKELY: %s", g);
++        ui_text(x, y, 1, class_colour(CL_DIGITAL), b);
++        y += 14;
++        if (e->id_files)
++            snprintf(b, sizeof(b), "%u SNAPSHOTS SAVED IN SD:/IQ", e->id_files);
++        else
++            snprintf(b, sizeof(b), "NO SNAPSHOTS SAVED (SD CARD?)");
++        ui_text(x, y, 1, ui_col.dim, b);
++    }
++    ui_button(16, BTN_Y0 - 30, 150, BTN_Y0 - 8, ID_INFO_WATCH, false, "WATCH");
++    ui_button(170, BTN_Y0 - 30, UI_W - 16, BTN_Y0 - 8, ID_INFO_CLOSE, false, "CLOSE");
 +}
 +
 +static void build_watch(void) {
@@ -5319,6 +6273,8 @@ index 0000000..ac6788a
 +        build_watch();
 +    else if (legend_on)
 +        build_legend();
++    else if (st->info_r >= 0)
++        build_info();
 +    else
 +        build_scan();
 +}
@@ -5415,10 +6371,22 @@ index 0000000..ac6788a
 +        legend_on = false;
 +        return;
 +    }
++    if (st->mode == M_SCAN && st->info_r >= 0) {
++        if (id == ID_INFO_WATCH)
++            watch_enter(st->info_r, st->info_k);
++        else if (id == ID_INFO_CLOSE)
++            st->info_r = -1;
++        return;
++    }
 +    if (st->mode == M_SCAN) {
 +        if (id == ID_TABLE) {
 +            int r = (y - TAB_Y0) / TAB_ROW, k = (x - TAB_X0) / TAB_COL;
 +            if (x < TAB_X0 || r < 0 || r >= ROWS || k < 0 || k >= COLS) return;
++            if (st->res[r][k].cls == CL_DIGITAL || st->res[r][k].cls == CL_WIFI) {
++                st->info_r = r;
++                st->info_k = k;
++                return;
++            }
 +            watch_enter(r, k);
 +            return;
 +        }
@@ -5429,6 +6397,7 @@ index 0000000..ac6788a
 +            ui_message(st->sim ? "SIM: TEST VTX ON R1 5658" : "SIM OFF");
 +            break;
 +        case 2:
++            ident_abort();
 +            memset(st->res, 0, sizeof(st->res));
 +            memset(st->col_valid, 0, sizeof(st->col_valid));
 +            st->floor_valid = false;

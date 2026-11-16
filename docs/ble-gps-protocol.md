@@ -128,9 +128,18 @@ phone must de-duplicate on (boot, seq).
 | 1 | analog video, PAL line sync | sync lock, % | 0 |
 | 2 | analog video, NTSC line sync | sync lock, % | 0 |
 | 3 | FM carrier, no line sync | 0 | 0 |
-| 4 | wideband continuous, digital video? | 0 | 0 |
+| 4 | wideband continuous, digital video? | bandwidth MHz (bits 0-7) and Wi-Fi verdict (bits 8-15, below) | OFDM useful symbol length, 0.1 µs (0 = none found) |
 | 5 | bursts (Wi-Fi or other packets) | 0 | 0 |
 | 6 | pulsed radar | pulse width, 0.01 µs | PRI, µs (0 = unknown) |
+
+For class 4 both details are 0 when the board did not identify the signal
+(firmware before 0.5.0). Wi-Fi verdict: 0 not checked, 1 no Wi-Fi frames heard,
+2 only weak Wi-Fi frames (another network further away), 3 a Wi-Fi network
+(beacons), 4 strong Wi-Fi frames without beacons, 5 OpenIPC / wfb-ng frames
+(digital FPV video), 6 no Wi-Fi channel covers the frequency. Symbol lengths:
+3.2 µs = Wi-Fi 802.11a/n/ac, 12.8 µs = Wi-Fi 6 data, 66.7 µs = LTE-like. The
+board sends no hit for cells it found to be Wi-Fi (3, 4). Adding these fields
+did not change the version: they were 0 before.
 
 When a HIT has no position (latitude 0x7FFFFFFF) or its FIX is older than
 30 s, the phone may place it at its own position at receipt and mark it as

@@ -91,7 +91,9 @@ install a build from another PC, uninstall the old one first.
    * **Map**: OpenStreetMap with one dot per hit, coloured by class (PAL red,
      NTSC orange, FM blue, digital purple, bursts grey, radar green). A dark
      ring means the phone placed the hit; a hollow ring is a SIM hit. Tap a dot for band/channel, MHz,
-     class, level, details, time, accuracy. **Me** centres on the phone,
+     class, level, details, time, accuracy (for digital hits from board
+     firmware 0.5.0: "not Wi-Fi" or "OpenIPC video link", the OFDM symbol
+     length and the bandwidth). **Me** centres on the phone,
      **All** fits all hits. Your position is the blue dot.
    * **Hits**: newest first; tap one to show it on the map.
    * **Log**: connects, disconnects, commands, hits, errors (last 5000 kept).

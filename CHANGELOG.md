@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0 (2026-11-15, not yet tested on the board)
+
+* **FPV VIDEO identifies DIGITAL? cells** (`fpv_ident.c`, docs/fpv-video.md):
+  an OFDM cyclic-prefix test on three 20 MS/s snapshots (symbol length: 3.2 µs
+  Wi-Fi, others), the occupied bandwidth from an 80 MS/s snapshot, and a
+  300 ms listen per Wi-Fi channel with the chip's own Wi-Fi receiver (beacons
+  and network name, other frames, OpenIPC/wfb-ng frames). Wi-Fi traffic
+  becomes a WIFI cell without a hit; OpenIPC shows as IPC. Tap a DIG/WIFI cell
+  for the details.
+* Hits of class 4 carry the result in detail 1 (bandwidth, Wi-Fi verdict) and
+  detail 2 (OFDM symbol); the Android app shows it. `fpv_ident.csv` in the
+  evidence log.
+* **SD snapshots:** each identification saves its four snapshots as SigMF
+  (`iq/`, ci16_le, with time, position and verdict) when a FAT32 card is in;
+  `tools/fpv_iq_report.py` turns a folder of them into an HTML report and
+  self-tests the checks on synthetic signals. Works the same without a card.
+* USB command `ident <mhz> [save]`.
+
 ## 0.4.0 (2026-11-15)
 
 * **Phone link:** the ESP-SDR Companion Android app (`android/`) gives the

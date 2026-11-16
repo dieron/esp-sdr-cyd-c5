@@ -88,6 +88,17 @@ and noise-like, possibly a digital video link) or **PKT** (bursts: Wi-Fi and
 other packet radios). A transmitter on the next channel also shows video
 sync; it is only labelled on the channel nearest its carrier.
 
+A strong **DIG** cell is then **identified** (about a second): an OFDM test
+(the symbol length tells Wi-Fi's 3.2 µs from other systems), its bandwidth
+from an 80 MS/s snapshot, and a short listen with the chip's own Wi-Fi
+receiver on the Wi-Fi channel over it. Router traffic becomes **WIFI** (blue,
+no hit for the phone); OpenIPC digital video (wfb-ng frames) reads **IPC**.
+Tap a DIG or WIFI cell for the details, including the network name. With a
+FAT32 SD card in, the snapshots are saved as SigMF in `iq/` for a closer look
+on a PC (`tools/fpv_iq_report.py`); without a card everything else works the
+same. Digital video can't be watched this way: the snapshots are far shorter
+than a video frame, and DJI and Walksnail links are proprietary and encrypted.
+
 Tap a channel to **WATCH** it. Each 16,380-sample snapshot holds about 12
 video lines; they are placed into the picture by capture time and
 re-anchored whenever a snapshot catches the vertical sync. A still scene
@@ -193,8 +204,10 @@ python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT scr
 
 `monitor --commands FILE` also sends each line added to FILE as a command:
 besides the ones above, `gps` (phone link state and last position), `fixnow`,
-`hittest` (queue a test hit for the phone) and `linkwin <adv_ms> <max_ms>`
-(longer link windows, for slow test clients).
+`hittest` (queue a test hit for the phone), `linkwin <adv_ms> <max_ms>`
+(longer link windows, for slow test clients) and `ident <mhz> [save]` (the
+FPV identification of a signal at any frequency, e.g. a known Wi-Fi channel;
+`save` writes its snapshots to the SD card).
 
 ## Frequency coverage
 
@@ -336,6 +349,10 @@ copy of the new files for browsing. How the pieces fit together is in
   100 % PAL lock between windows. After the internal-heap fix, 22 windows out
   of 22 worked (about a third failed before). Real transmitters and radars
   have not been through this path yet.
+* **DIG identification** (0.5.0, 2026-11-15): the OFDM and bandwidth checks
+  pass on synthetic Wi-Fi, LTE-like, FM and noise signals
+  (`tools/fpv_iq_report.py --selftest`). Not yet run on the board: the Wi-Fi
+  listen between SDR captures and the SD snapshots are untested on hardware.
 * The SD card on the development unit doesn't mount (probably exFAT); the
   evidence log in flash and USB screenshots work without it.
 * The band sweep and the 80 MHz display clock still need a check on
