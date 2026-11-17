@@ -39,6 +39,12 @@
   marker are saved in NVS ("screen", apart from the settings) 3 s after a
   change and restored at start. A restore that does not last 10 s is skipped
   at the next start. Tested with resets.
+* **More channel labels:** a second row over the spectrum marks Bluetooth LE
+  advertising channels (B37-B39), Zigbee/Thread 15/20/25 and FPV Raceband
+  R1-R8, each set in its own colour.
+* Fixed: 5 GHz channel lines and numbers above 5.72 GHz were 5 MHz off
+  (148, 152, ... instead of 149, 153, ...; 149 and 165 never labelled), and
+  RADAR named channels there the same wrong way.
 * **LIST opens as it was left:** the same tab, each tab's scroll position and
   the last preset or tool chosen (marked); kept over a power cycle too (the
   screen record is now "SCR2", so the first start after updating does not

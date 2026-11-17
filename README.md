@@ -31,6 +31,20 @@ buttons, 2.4 GHz only).
 └───────┴───────┴───────┴───────┴───────┴────────┘
 ```
 
+Labels along the top of the spectrum, each at a dotted line on its centre
+frequency:
+
+* **Wi-Fi channels** (first row, lilac): on 2.4 GHz every channel gets a
+  line and 1, 6 and 11 (the three that don't overlap) a number; on 5 GHz
+  every 20 MHz channel, 36 to 177, is numbered (fewer when zoomed out).
+* **Other channel sets that don't overlap** (second row): **B37 B38 B39**
+  (blue) Bluetooth LE advertising channels, 2402 / 2426 / 2480 MHz; **Z15
+  Z20 Z25** (green) Zigbee / Thread channels in the gaps between Wi-Fi 1, 6
+  and 11, 2425 / 2450 / 2475 MHz; **R1-R8** (orange) FPV Raceband, 5658-5917
+  MHz, 37 MHz apart. When two would touch (zoomed out) the later one is left
+  out.
+* The reddish line in the middle is the tuned centre.
+
 ## Touch controls
 
 | Gesture | Action |

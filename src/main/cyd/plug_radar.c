@@ -113,7 +113,7 @@ static int x_of_khz(int64_t khz) {
 
 /* 20 MHz Wi-Fi channel a frequency falls in, 0 if none */
 static int wifi_channel(int64_t khz) {
-    for (int ch = 36; ch <= 177; ch += 4) {
+    for (int ch = 36; ch <= 177; ch = ch == 144 ? 149 : ch + 4) { /* 149 up, not 148 */
         int64_t c = (5000 + 5LL * ch) * 1000;
         if (khz >= c - 10000 && khz < c + 10000) return ch;
     }

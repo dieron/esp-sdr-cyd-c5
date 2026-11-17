@@ -51,10 +51,10 @@ index bb82010..fac4d8f 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..d64032f
+index 0000000..f7287a1
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2762 @@
+@@ -0,0 +1,2791 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -372,7 +372,7 @@ index 0000000..d64032f
 +
 +ui_colours_t ui_col;
 +static uint16_t c_bg, c_status, c_grid, c_marker, c_major, c_centre, c_fill, c_line, c_peak, c_text, c_dim, c_warn,
-+    c_accent, c_chan, c_panel, c_panel_hi, c_button, c_button_on, c_border, c_mkr, c_tool;
++    c_accent, c_chan, c_panel, c_panel_hi, c_button, c_button_on, c_border, c_mkr, c_tool, c_ble, c_zig, c_fpv;
 +
 +static void colours_init(void) {
 +    c_bg = lcd_rgb(0, 0, 0);
@@ -389,6 +389,9 @@ index 0000000..d64032f
 +    c_warn = lcd_rgb(255, 90, 60);
 +    c_accent = lcd_rgb(120, 200, 255);
 +    c_chan = lcd_rgb(150, 150, 230);
++    c_ble = lcd_rgb(90, 190, 255);  /* Bluetooth LE advertising channels */
++    c_zig = lcd_rgb(120, 220, 120); /* Zigbee / Thread */
++    c_fpv = lcd_rgb(255, 160, 80);  /* FPV Raceband */
 +    c_panel = lcd_rgb(12, 16, 28);
 +    c_panel_hi = lcd_rgb(30, 60, 110);
 +    c_button = lcd_rgb(24, 30, 46);
@@ -567,7 +570,8 @@ index 0000000..d64032f
 +    /* Wi-Fi channels: 2.4 GHz 1-14 (1/6/11 labelled), 5 GHz 20 MHz channels */
 +    for (int ch = 1; ch <= 13; ch++) add_channel(2407 + 5 * ch, (ch == 1 || ch == 6 || ch == 11) ? 2 : 1);
 +    add_channel(2484, 1);
-+    for (int ch = 32; ch <= 177; ch += 4) add_channel(5000 + 5 * ch, 2);
++    /* 5 GHz: 32-144 and 149-177 (UNII-3/4 start at 149, not 148) */
++    for (int ch = 32; ch <= 177; ch = ch == 144 ? 149 : ch + 4) add_channel(5000 + 5 * ch, 2);
 +    if (!sweeping() && W / 2 - app->shift_px >= 0 && W / 2 - app->shift_px < W)
 +        app->marker[W / 2 - app->shift_px] = 3; /* the tuned centre (DC notch) */
 +    /* Axis: labels at least ~64 px apart, minor ticks halfway. */
@@ -998,7 +1002,7 @@ index 0000000..d64032f
 +        text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
 +    }
 +    int px_per_ch = (int)(20000LL * W / app->view_span_khz);
-+    for (int ch = 32; ch <= 177; ch += 4) {
++    for (int ch = 32; ch <= 177; ch = ch == 144 ? 149 : ch + 4) {
 +        if (px_per_ch < 16 && ch != 36 && ch != 52 && ch != 100 && ch != 116 && ch != 132 && ch != 149 && ch != 165)
 +            continue;
 +        int x = khz_to_x((5000 + 5 * ch) * 1000LL);
@@ -1006,6 +1010,31 @@ index 0000000..d64032f
 +        snprintf(b, sizeof(b), "%d", ch);
 +        text_add(x + 2, SPEC_Y + 2, 1, c_chan, b);
 +        last_x = x;
++    }
++    /* A second row: other common channel sets whose channels do not overlap.
++     * BLE advertising 37/38/39; Zigbee/Thread 15/20/25 (the gaps between Wi-Fi
++     * 1, 6 and 11); FPV Raceband R1-R8. In frequency order; a label that would
++     * touch the one before it is left out. */
++    static const struct {
++        uint16_t mhz;
++        char name[4];
++        uint8_t set; /* 0 BLE, 1 Zigbee, 2 Raceband */
++    } other[] = {
++        {2402, "B37", 0}, {2425, "Z15", 1}, {2426, "B38", 0}, {2450, "Z20", 1}, {2475, "Z25", 1},
++        {2480, "B39", 0}, {5658, "R1", 2},  {5695, "R2", 2},  {5732, "R3", 2},  {5769, "R4", 2},
++        {5806, "R5", 2},  {5843, "R6", 2},  {5880, "R7", 2},  {5917, "R8", 2},
++    };
++    const uint16_t set_col[3] = {c_ble, c_zig, c_fpv};
++    int next_x = -100;
++    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
++        int x = khz_to_x(other[i].mhz * 1000LL);
++        if (x < 0 || x < next_x) continue;
++        int w = text_width(other[i].name, 1);
++        int tx = x + 2 + w < W ? x + 2 : x - 1 - w; /* at the right edge: left of the line */
++        if (tx < 0 || tx < next_x) continue;
++        text_add(tx, SPEC_Y + 12, 1, set_col[other[i].set], other[i].name);
++        rect_add(x, SPEC_Y + 12, x + 1, SPEC_Y + 19, set_col[other[i].set], false, 0);
++        next_x = (tx > x ? tx + w : x + 1) + 4;
 +    }
 +    /* frequency labels */
 +    for (int x = 0; x < W; x++) {
@@ -6807,7 +6836,7 @@ index 0000000..99c2ada
 +};
 diff --git a/main/cyd/plug_radar.c b/main/cyd/plug_radar.c
 new file mode 100644
-index 0000000..8bf9fba
+index 0000000..e494252
 --- /dev/null
 +++ b/main/cyd/plug_radar.c
 @@ -0,0 +1,709 @@
@@ -6926,7 +6955,7 @@ index 0000000..8bf9fba
 +
 +/* 20 MHz Wi-Fi channel a frequency falls in, 0 if none */
 +static int wifi_channel(int64_t khz) {
-+    for (int ch = 36; ch <= 177; ch += 4) {
++    for (int ch = 36; ch <= 177; ch = ch == 144 ? 149 : ch + 4) { /* 149 up, not 148 */
 +        int64_t c = (5000 + 5LL * ch) * 1000;
 +        if (khz >= c - 10000 && khz < c + 10000) return ch;
 +    }
