@@ -23,7 +23,8 @@
   left a correlation floor of 0.1-0.25 on quiet channels; short Wi-Fi frames
   were rejected as periodic (their preamble correlates at half the lag); the
   network name was taken from a louder hidden mesh network; identified cells
-  lost their label on the next quiet pass.
+  lost their label on the next quiet pass; the SigMF meta wasn't valid JSON
+  when the verdict quoted a network name. Saving to a FAT32 card tested.
 
 ## 0.4.0 (2026-11-15)
 

@@ -355,11 +355,11 @@ copy of the new files for browsing. How the pieces fit together is in
   between SDR captures works (home router found at -38 dBm with its name),
   the OFDM test finds Wi-Fi's 3.2 µs symbol in frames and matches the PC's
   analysis of the same samples, and an FPV scan turned a DIGITAL? cell into
-  WIFI. Not yet seen: the details panel on a real cell (the band-A Wi-Fi here
-  is weak), a real digital FPV transmitter, and saving to an SD card
-  (docs/fpv-video.md).
-* The SD card on the development unit doesn't mount (probably exFAT); the
-  evidence log in flash and USB screenshots work without it.
+  WIFI. Snapshots save to a FAT32 SD card and the PC report reads them.
+  Not yet seen: the details panel on a real cell (no busy Wi-Fi in the FPV
+  band here), and a real digital FPV transmitter (docs/fpv-video.md).
+* An exFAT card doesn't mount; the evidence log in flash and USB screenshots
+  work without a card.
 * The band sweep and the 80 MHz display clock still need a check on
   hardware.
 * This build only receives. Transmitting in most of these bands needs a

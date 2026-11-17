@@ -226,5 +226,14 @@ carrier with line-rate modulation (no OFDM), and the 16.6 MHz width of Wi-Fi.
 * FPV VIDEO scan: a DIGITAL? cell (B2, 5752 MHz) was identified as WIFI from a
   neighbour's guest network at -78 dBm. The Wi-Fi in band A here is too weak
   to reach 12 dB over the floor often, so the details panel has not been seen
-  with a real cell yet. Everything ran without an SD card (0 files); saving
-  to a card is untested.
+  with a real cell yet. Everything ran without an SD card (0 files).
+* An access point that only sends beacons (about 0.3 ms every 100 ms) almost
+  never lands in a cell's 0.8 ms snapshot, so it stays below the candidate
+  threshold even at -47 dBm; the scan needs traffic. A 12-minute watch with
+  phone speed tests found nothing because the home router had moved itself
+  to channel 36, outside the table.
+* SD card (2026-11-16, FAT32): `ident <mhz> save` wrote its four snapshots to
+  `iq/` and `fpv_iq_report.py` read them back. The first meta files were not
+  valid JSON: the verdict quotes the network name without escaping (fixed;
+  the board was flashed and the files checked again). Without a time source
+  the meta has no `core:datetime`.

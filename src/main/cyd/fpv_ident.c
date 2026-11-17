@@ -506,11 +506,13 @@ bool fpv_iq_meta(const fpv_iq_info_t *in, const fpv_ident_t *id) {
     P("    \"espsdr:filter_mhz\": %u,\n", in->filter_mhz);
     P("    \"espsdr:simulator\": %s,\n", in->sim ? "true" : "false");
     json_str(ssid, sizeof(ssid), id->ssid);
+    char v2[200]; /* the verdict quotes the network name */
+    json_str(v2, sizeof(v2), vt);
     P("    \"espsdr:ident\": {\"verdict\": \"%s\", \"ofdm_tu_ns\": %u, \"ofdm_cp_corr\": %u.%03u, "
       "\"ofdm_median_corr\": %u.%03u, \"bw_khz\": %u, \"bw_at_least\": %s, \"centre_offset_khz\": %d, "
       "\"wifi\": %u, \"wifi_channel\": %u, \"wifi_rssi_dbm\": %d, \"wifi_frames\": %u, \"wifi_beacons\": %u, "
       "\"wfb_frames\": %u, \"ssid\": \"%s\"}\n",
-      vt, (unsigned)id->tu_ns, id->cp_x1000 / 1000, id->cp_x1000 % 1000, id->base_x1000 / 1000,
+      v2, (unsigned)id->tu_ns, id->cp_x1000 / 1000, id->cp_x1000 % 1000, id->base_x1000 / 1000,
       id->base_x1000 % 1000, id->bw_khz, id->bw_wide ? "true" : "false", id->centre_khz, id->wifi, id->wifi_chan,
       id->wifi_rssi, id->frames, id->beacons, id->wfb, ssid);
     P("  },\n  \"captures\": [{\"core:sample_start\": 0, \"core:frequency\": %u000000", in->mhz);
