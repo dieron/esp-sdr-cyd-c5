@@ -84,7 +84,7 @@ install a build from another PC, uninstall the old one first.
 4. The tabs:
    * **Status**: a steady link status, board INFO, MTU, FIX period, the
      phone's position, the last FIX sent, counters for this run.
-     **Check a channel** asks the board's FPV VIDEO scan to identify one
+     **Check a channel** (at the bottom) asks the board's FPV VIDEO scan to identify one
      band-table channel now (board firmware 0.5.0, the board on the FPV VIDEO
      scan screen): pick the band (A B E F R L) and channel (1-8), tap
      **Check**. The request waits for the next link window; the card shows

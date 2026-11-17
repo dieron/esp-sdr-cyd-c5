@@ -361,8 +361,6 @@ fun StatusScreen(totalHits: Int) {
             }
         }
 
-        CellCheckSection(running = running, haveBoard = boardAddress != null, now = now)
-
         Section("Logging") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -461,6 +459,7 @@ fun StatusScreen(totalHits: Int) {
                 OutlinedButton(onClick = { openAppSettings(ctx) }) { Text("App settings") }
             }
         }
+        CellCheckSection(running = running, haveBoard = boardAddress != null, now = now)
         Spacer(Modifier.heightIn(min = 12.dp))
     }
 
