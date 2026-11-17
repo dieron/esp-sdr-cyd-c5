@@ -153,8 +153,7 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
     unsigned blf = 0;
     for (int Lf = (int)(bl * DEC) - REFINE; Lf <= (int)(bl * DEC) + REFINE; Lf++) {
         if (Lf <= 0 || (unsigned)Lf >= nf / 2) continue;
-        unsigned cnt = nf - (unsigned)Lf;
-        if (cnt > 8192) cnt = 8192;
+        unsigned cnt = nf - (unsigned)Lf; /* all of it: the frame may be late in the snapshot */
         int64_t cr = 0, cim = 0, en = 0;
         for (unsigned i = 0; i < cnt; i++) {
             /* DEC times the samples, to take off the same DC offset */
@@ -175,7 +174,7 @@ void fpv_ofdm_scan(const uint32_t *w, unsigned n, unsigned fs_hz, void *scratch,
     /* a best lag at the edge of the window: no real peak there (noise) */
     if (!blf || blf == bl * DEC - REFINE || blf == bl * DEC + REFINE) return;
     out->tu_ns = (uint32_t)((uint64_t)blf * 1000000000ull / fs_hz);
-    out->cp_x1000 = (uint16_t)(bestf * 1000);
+    out->cp_x1000 = (uint16_t)(best / 10); /* the correlation the test passed, comparable to the median */
 }
 
 /* ---------- occupied bandwidth from an 80 MS/s snapshot ---------- */

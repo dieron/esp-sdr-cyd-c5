@@ -80,3 +80,5 @@ int cyd_db4(uint64_t p);
 
 extern const plugin_t plugin_fpv;
 extern const plugin_t plugin_radar;
+/* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
+bool fpv_ident_request(const char *cell);

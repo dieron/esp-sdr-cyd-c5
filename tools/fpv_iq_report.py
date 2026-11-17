@@ -49,7 +49,8 @@ def load(meta_path):
 
 def board_ofdm(x, fs):
     """The board's OFDM test (fpv_ident.c), in floating point: coarse search on
-    4-sample averages, then the best full-rate lag around the peak."""
+    4-sample averages, then the best full-rate lag around the peak
+    over the whole snapshot."""
     dec = 4
     m = len(x) // dec
     y = x[: m * dec].reshape(m, dec).mean(axis=1)
@@ -81,13 +82,13 @@ def board_ofdm(x, fs):
         for lf in range(bl * dec - 6, bl * dec + 7):
             if lf <= 0 or lf >= len(x) // 2:
                 continue
-            cnt = min(len(x) - lf, 8192)
+            cnt = len(x) - lf
             a, b = xm[:cnt], xm[lf: lf + cnt]
             v = abs(np.vdot(b, a)) / np.sum(np.abs(a) ** 2)
             if v > bestf:
                 bestf, blf = v, lf
         if blf not in (bl * dec - 6, bl * dec + 6):  # at the window's edge: no real peak (noise)
-            tu, cp = blf / fs * 1e6, bestf
+            tu, cp = blf / fs * 1e6, best  # the coarse correlation the test passed
     return dict(tu_us=tu, cp=cp, median=med, lags_us=lags * dec / fs * 1e6, r=r)
 
 

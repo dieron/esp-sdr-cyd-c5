@@ -1883,6 +1883,7 @@ static void take_screenshot(void) {
  *   info         version, plugin, frequency
  *   ident <mhz> [save]  identify a signal as the FPV plugin does
  *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
+ *   identcell <cell>    FPV VIDEO scan: identify that cell (A7) now, busy or not
  *
  * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
  * card cannot appear as a USB drive; this is the way to get files off it. The
@@ -2252,6 +2253,11 @@ static void usb_command(char *line) {
         printf("CYD-OK fixnow\n");
     } else if (!strcmp(cmd, "ident") && a1) {
         usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
+    } else if (!strcmp(cmd, "identcell") && a1) {
+        if (app->plugin != &plugin_fpv || !fpv_ident_request(a1))
+            printf("CYD-ERR identcell: open FPV VIDEO on its scan screen, cell like A7\n");
+        else
+            printf("CYD-OK identcell %s\n", a1);
     } else if (!strcmp(cmd, "iq") && a1) {
         usb_iq((unsigned)atoi(a1), a2 ? (unsigned)atoi(a2) : 20);
     } else if (!strcmp(cmd, "hittest")) {
@@ -2262,7 +2268,7 @@ static void usb_command(char *line) {
     } else {
         printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
                " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
-               " iq <mhz> [20|80]\n");
+               " iq <mhz> [20|80], identcell <cell>\n");
     }
     fflush(stdout);
 }

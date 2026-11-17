@@ -129,8 +129,10 @@ typedef struct {
     uint32_t sweep_ms;
     unsigned sweeps;
     /* identification in progress */
-    bool id_on;
+    bool id_on, id_forced;
     int id_r, id_k, id_step, id_level_db, id_nfiles;
+    volatile bool force_on; /* USB "identcell": identify this cell next */
+    int force_r, force_k;
     unsigned id_mhz;
     uint16_t id_seq;
     fpv_ident_t id;
@@ -321,7 +323,9 @@ static void sweep_done(void) {
     /* channels that dropped back into the noise lose their label */
     for (int i = 0; i < NCH; i++) {
         chres_t *e = &st->res[i / COLS][i % COLS];
-        if (e->cls != CL_NONE && e->level_q4 < st->floor_q4 + CAND_DB * 2 && t - e->verified_ms > 6000)
+        /* an identified cell keeps its label while the identification is fresh (as in verify_process) */
+        bool fresh = (e->cls == CL_WIFI || (e->cls == CL_DIGITAL && e->ident_ms)) && t - e->ident_ms < IDENT_EVERY_MS;
+        if (e->cls != CL_NONE && !fresh && e->level_q4 < st->floor_q4 + CAND_DB * 2 && t - e->verified_ms > 6000)
             e->cls = CL_NONE;
     }
 }
@@ -390,7 +394,7 @@ static void ident_metas(void) {
     for (int i = 0; i < st->id_nfiles; i++) {
         fpv_iq_info_t in = {.name = st->id_file[i].name, .rate_hz = st->id_file[i].rate, .mhz = st->id_mhz,
                             .n = SDR_MAX_SAMPLES, .filter_mhz = st->id_file[i].filter, .utc = st->id_file[i].utc,
-                            .cell = nm, .cls = "DIGITAL?", .level_db = st->id_level_db, .sim = st->sim};
+                            .cell = nm, .cls = st->id_forced ? "USB IDENTCELL" : "DIGITAL?", .level_db = st->id_level_db, .sim = st->sim};
         fpv_iq_meta(&in, &st->id);
     }
 }
@@ -399,6 +403,35 @@ static void ident_abort(void) {
     if (!st->id_on) return;
     st->id_on = false;
     ident_metas();
+}
+
+/* step 1 when the verify snapshot is the first OFDM test, 0 to capture all of them */
+static void ident_begin(int r, int k, unsigned mhz, int step, bool forced) {
+    chres_t *e = &st->res[r][k];
+    st->id_on = true;
+    st->id_forced = forced;
+    st->id_r = r;
+    st->id_k = k;
+    st->id_mhz = mhz;
+    st->id_step = step;
+    st->id_seq++;
+    st->id_nfiles = 0;
+    st->id_level_db = (e->level_q4 - st->floor_q4) / 4;
+    memset(&st->id, 0, sizeof(st->id));
+}
+
+/* USB "identcell A7": identify one cell now, busy or not, to test the
+ * identification and its details panel without a transmitter. The result
+ * labels the cell WIFI or DIGITAL so a tap opens the panel; no hit is sent. */
+bool fpv_ident_request(const char *cell) {
+    if (!st || st->mode != M_SCAN || !cell || strlen(cell) != 2) return false;
+    const char *rp = memchr(row_names, cell[0] & ~0x20, ROWS);
+    int k = cell[1] - '1';
+    if (!rp || k < 0 || k >= COLS) return false;
+    st->force_r = (int)(rp - row_names);
+    st->force_k = k;
+    st->force_on = true;
+    return true;
 }
 
 /* A DIGITAL? cell worth a hit: true when its hit must wait for an
@@ -419,15 +452,7 @@ static bool ident_needed(int r, int k, const uint32_t *w, const plug_capture_t *
         return false;
     }
     if (st->id_on) return true; /* next verify */
-    st->id_on = true;
-    st->id_r = r;
-    st->id_k = k;
-    st->id_mhz = c->mhz;
-    st->id_step = 1;
-    st->id_seq++;
-    st->id_nfiles = 0;
-    st->id_level_db = (e->level_q4 - st->floor_q4) / 4;
-    memset(&st->id, 0, sizeof(st->id));
+    ident_begin(r, k, c->mhz, 1, false);
     fpv_ofdm_scan(w, c->n, rate_hz(c->rate), sdr_scratch(), &st->id);
     ident_save(w, c);
     return true;
@@ -441,7 +466,12 @@ static void ident_finish(void) {
     e->id = st->id;
     e->ident_ms = ui_now_ms();
     e->id_files = (uint8_t)st->id_nfiles;
-    if (e->cls == CL_DIGITAL && (st->id.wifi == FPV_WIFI_NET || st->id.wifi == FPV_WIFI_DATA)) e->cls = CL_WIFI;
+    bool wifi = st->id.wifi == FPV_WIFI_NET || st->id.wifi == FPV_WIFI_DATA;
+    if (e->cls == CL_DIGITAL && wifi) e->cls = CL_WIFI;
+    if (st->id_forced && e->cls != CL_VIDEO) {
+        e->cls = wifi ? CL_WIFI : CL_DIGITAL;
+        e->verified_ms = e->ident_ms;
+    }
     ident_metas();
     char vt[96], pos[64], ssid[40], line[256], nm[3];
     fpv_ident_text(&st->id, vt, sizeof(vt));
@@ -460,7 +490,7 @@ static void ident_finish(void) {
              st->id.centre_khz, (unsigned)st->id.tu_ns, st->id.cp_x1000, st->id.base_x1000, st->id_nfiles,
              st->sim ? ",sim" : "");
     ui_log_append("fpv_ident.csv", line);
-    if (e->cls == CL_DIGITAL) maybe_hit(st->id_r, st->id_k, e, 0);
+    if (e->cls == CL_DIGITAL && !st->id_forced) maybe_hit(st->id_r, st->id_k, e, 0);
 }
 
 static void ident_process(const uint32_t *w, const plug_capture_t *c) {
@@ -642,6 +672,10 @@ static bool fpv_plan(plug_capture_t *c) {
         c->bw_mhz = 24;
         c->n = SDR_MAX_SAMPLES;
         return true;
+    }
+    if (st->force_on && !st->id_on) {
+        st->force_on = false;
+        ident_begin(st->force_r, st->force_k, chan_mhz[st->force_r][st->force_k], 0, true);
     }
     if (st->id_on) {
         c->mhz = st->id_mhz;

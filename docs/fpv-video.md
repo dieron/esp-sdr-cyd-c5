@@ -180,6 +180,10 @@ saves the snapshots with `save`), for tests on a known Wi-Fi channel.
 `cyd_usb.py COM12 iq <mhz> [20|80] [count] [dir]` sends raw captures to the PC
 as SigMF instead (no card needed, under a second each) and prints the board's
 own OFDM verdict on the same samples.
+`cyd_usb.py COM12 identcell A7` (FPV VIDEO open on its scan screen)
+identifies one cell now, busy or not, as if the scan had found it: the cell
+becomes WIFI or DIG, so a tap opens the details panel. No hit is sent, and
+the SigMF meta says `USB IDENTCELL` instead of `DIGITAL?`.
 
 ### Snapshots on the SD card
 
@@ -237,3 +241,14 @@ carrier with line-rate modulation (no OFDM), and the 16.6 MHz width of Wi-Fi.
   valid JSON: the verdict quotes the network name without escaping (fixed;
   the board was flashed and the files checked again). Without a time source
   the meta has no `core:datetime`.
+* Details panel (2026-11-16, cells identified with `identcell`): A7 became
+  WIFI from a neighbour's network at -76 dBm (network name, frame counts,
+  "Wi-Fi traffic, not FPV video"); B1 (5733 MHz) stayed DIG with "no Wi-Fi
+  channel here, no OFDM". CLOSE, WATCH and back to SCAN work, and the labels
+  last the 60 s of a fresh result. Fixed: the sweep's "back in the noise"
+  rule removed fresh labels too, the refined OFDM lag used only the first
+  half of the snapshot, and the panel showed the refined correlation (0.03)
+  instead of the one the test passed (0.11). Quiet cells have medians of
+  0.02-0.08, raised by the receiver's own narrow tone a few hundred kHz off
+  centre; the thresholds are relative to the median, so this costs
+  sensitivity, not false results.

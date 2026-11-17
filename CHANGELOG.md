@@ -25,6 +25,12 @@
   network name was taken from a louder hidden mesh network; identified cells
   lost their label on the next quiet pass; the SigMF meta wasn't valid JSON
   when the verdict quoted a network name. Saving to a FAT32 card tested.
+* USB `identcell <cell>` (`cyd_usb.py COM12 identcell A7`): FPV VIDEO
+  identifies that cell now, busy or not, so its details panel can be tested
+  without a transmitter. Tested: WIFI and DIG panels, CLOSE, WATCH.
+* The OFDM refine step uses the whole snapshot (was the first half), and the
+  reported prefix correlation is the one the test passed; identified cells
+  keep their label in the sweep too while the result is fresh.
 
 ## 0.4.0 (2026-11-15)
 

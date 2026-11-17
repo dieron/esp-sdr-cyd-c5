@@ -10,6 +10,8 @@
     python cyd_usb.py COM12 log [outdir]           copy the evidence log (kept in flash) into files
     python cyd_usb.py COM12 logclear               empty the evidence log
     python cyd_usb.py COM12 ident <mhz> [save]     identify a signal as FPV VIDEO does
+    python cyd_usb.py COM12 identcell <cell>       FPV VIDEO scan: identify that cell (A7) now, busy
+        or not; tap it afterwards for the details panel
     python cyd_usb.py COM12 iq <mhz> [20|80] [count] [outdir]
         raw captures (20 or 80 MS/s) saved as SigMF in outdir (default "iq"),
         for tools/fpv_iq_report.py: snapshots without an SD card
@@ -238,7 +240,7 @@ def cmd_monitor(b, shots, commands):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port")
-    ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "ident", "iq",
+    ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "ident", "identcell", "iq",
                                            "monitor"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--shots", help="monitor: directory for screenshots")
@@ -307,10 +309,25 @@ def main():
             ap.error("ident needs a frequency in MHz")
         b.send("ident " + " ".join(a.args[:2]))
         for t in b.lines(8):
-            if t.startswith("CYD-"):
+            if "CYD-" in t:  # a board log line can be cut by it
+                t = t[t.index("CYD-"):]
                 print(t)
                 if t.startswith(("CYD-IDENT", "CYD-ERR")):
                     return 0 if t.startswith("CYD-IDENT") else 1
+        return 1
+    if a.command == "identcell":
+        if len(a.args) != 1:
+            ap.error("identcell needs a cell such as A7")
+        b.send("identcell " + a.args[0])
+        for t in b.lines(12):
+            if "CYD-ERR" in t:  # a board log line can be cut by it
+                print(t[t.index("CYD-ERR"):])
+                return 1
+            if "CYD-OK" in t or "fpv: ofdm" in t or "fpv: wifi" in t or "fpv: width" in t:
+                print(t)
+            if "fpv: ident " in t:
+                print(t)
+                return 0
         return 1
     if a.command == "logclear":
         b.send("logclear")
