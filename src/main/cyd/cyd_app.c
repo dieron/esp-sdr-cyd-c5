@@ -264,6 +264,11 @@ typedef struct {
     overlay_t overlay;
     popup_t pop;
     int list_group, list_scroll; /* scroll in pixels */
+    /* LIST comes back as it was left: the tab, each tab's scroll and the
+     * last preset or tool chosen (-1 = none yet) */
+    bool list_opened;
+    int16_t list_scroll_g[GROUPS];
+    int16_t list_last, list_last_tool;
     char key_buf[8];
     int tool_pressed, hit_pressed;
     /* gesture */
@@ -1037,9 +1042,12 @@ static void build_list(void) {
     if (app->list_group == GROUP_TOOLS) {
         for (int i = 0; i < PLUGIN_COUNT; i++) {
             int y = LIST_Y0 + i * LIST_ROW;
-            if (app->hit_pressed == HIT_PLUGLIST + i) rect_add(2, y, W - 2, y + LIST_ROW - 1, c_panel_hi, false, 0);
+            bool last = i == app->list_last_tool;
+            if (app->hit_pressed == HIT_PLUGLIST + i || last)
+                rect_add(2, y, W - 2, y + LIST_ROW - 1, app->hit_pressed == HIT_PLUGLIST + i ? c_panel_hi : c_button,
+                         false, 0);
             hit_add(0, y, W, y + LIST_ROW, HIT_PLUGLIST + i);
-            text_add(8, y + 4, 2, c_text, plugins[i]->name);
+            text_add(8, y + 4, 2, last ? c_accent : c_text, plugins[i]->name);
             text_add(W - 8 - text_width(plugins[i]->note, 1), y + 7, 1, c_dim, plugins[i]->note);
         }
         return;
@@ -1049,12 +1057,14 @@ static void build_list(void) {
     int max_scroll = n * LIST_ROW - LIST_ROWS * LIST_ROW;
     if (app->list_scroll > max_scroll) app->list_scroll = max_scroll;
     if (app->list_scroll < 0) app->list_scroll = 0;
+    app->list_scroll_g[app->list_group] = (int16_t)app->list_scroll; /* for the next time */
     int first = app->list_scroll / LIST_ROW;
     for (int r = 0; r < LIST_ROWS && first + r < n; r++) {
         const preset_t *p = &presets[idx[first + r]];
         int y = LIST_Y0 + r * LIST_ROW;
         bool cur = (p->span == SPAN_SWEEP) ? sweeping() && band_of(p->mhz) == app->band
                                            : !sweeping() && p->mhz == app->target_mhz && p->span == app->span;
+        cur |= idx[first + r] == app->list_last; /* the last one chosen stays marked */
         if (app->hit_pressed == HIT_LIST + idx[first + r] || cur)
             rect_add(2, y, W - 2, y + LIST_ROW - 1, app->hit_pressed == HIT_LIST + idx[first + r] ? c_panel_hi : c_button,
                      false, 0);
@@ -1253,7 +1263,7 @@ static bool settings_load(void) {
  * keeps its layout. Saved SAVE_DELAY_MS after the last change. A restore
  * that does not survive SCR_SURVIVE_MS (a crash in a plugin at start) is not
  * tried again: "scr_try" is set before it and cleared once it has lasted. */
-#define SCR_MAGIC 0x53435231u /* "SCR1" */
+#define SCR_MAGIC 0x53435232u /* "SCR2": with the LIST state */
 #define SCR_SURVIVE_MS 10000
 typedef struct {
     uint32_t magic;
@@ -1262,6 +1272,10 @@ typedef struct {
     uint8_t pad[2];
     int64_t marker_khz;
     uint8_t plug[PLUG_STATE_MAX];
+    /* LIST: opened yet, tab, last preset and tool chosen (-1 none), scroll per tab */
+    uint8_t list_opened, list_group;
+    int16_t list_last, list_last_tool;
+    int16_t list_scroll_g[GROUPS];
 } screen_t;
 static screen_t scr_saved, scr_pending;
 static int64_t scr_changed_ms;
@@ -1273,6 +1287,11 @@ static void screen_now(screen_t *s) {
     for (unsigned i = 0; i < sizeof(plugins) / sizeof(plugins[0]); i++)
         if (plugins[i] == app->plugin) s->plugin = (uint8_t)(i + 1);
     s->marker_khz = app->marker_khz;
+    s->list_opened = app->list_opened;
+    s->list_group = (uint8_t)app->list_group;
+    s->list_last = app->list_last;
+    s->list_last_tool = app->list_last_tool;
+    memcpy(s->list_scroll_g, app->list_scroll_g, sizeof(s->list_scroll_g));
     if (app->plugin && app->plugin->state_save) {
         size_t n = app->plugin->state_save(s->plug, sizeof(s->plug));
         s->plug_len = (uint8_t)(n > sizeof(s->plug) ? sizeof(s->plug) : n);
@@ -1332,6 +1351,11 @@ static void screen_restore(void) {
             scr_try_set = true;
         }
         app->marker_khz = s.marker_khz;
+        app->list_opened = s.list_opened && s.list_group < GROUPS;
+        if (app->list_opened) app->list_group = s.list_group;
+        app->list_last = s.list_last < PRESET_COUNT ? s.list_last : -1;
+        app->list_last_tool = s.list_last_tool < PLUGIN_COUNT ? s.list_last_tool : -1;
+        for (int g = 0; g < GROUPS; g++) app->list_scroll_g[g] = s.list_scroll_g[g] > 0 ? s.list_scroll_g[g] : 0;
         if (plug) {
             const plugin_t *p = plugins[s.plugin - 1];
             plugin_enter(p);
@@ -1611,7 +1635,7 @@ static void open_menu_popup(void) {
 }
 
 static void take_screenshot(void);
-static void take_screenshot_to(bool sd);
+static void take_screenshot_to(bool sd, bool overlays);
 static void touch_calibrate(void);
 
 static void marker_to_peak(void) {
@@ -1753,8 +1777,11 @@ static void on_tap(int id, int x, int y) {
         case 3: set_band(1 - app->band); break;
         case 4:
             app->overlay = OV_LIST;
-            app->list_group = sweeping() ? app->band : band_of(app->target_mhz);
-            app->list_scroll = 0;
+            if (!app->list_opened) { /* the first time: the tab of the band in use */
+                app->list_opened = true;
+                app->list_group = sweeping() ? app->band : band_of(app->target_mhz);
+            }
+            app->list_scroll = app->list_scroll_g[app->list_group % GROUPS];
             break;
         case 5: open_menu_popup(); break;
         }
@@ -1770,16 +1797,19 @@ static void on_tap(int id, int x, int y) {
     }
     if (id >= HIT_LIST && id < HIT_LIST + PRESET_COUNT) {
         app->overlay = OV_NONE;
+        app->list_last = (int16_t)(id - HIT_LIST);
         apply_preset(id - HIT_LIST);
         return;
     }
     if (id >= HIT_TAB && id < HIT_TAB + GROUPS) {
+        app->list_scroll_g[app->list_group % GROUPS] = (int16_t)app->list_scroll;
         app->list_group = id - HIT_TAB;
-        app->list_scroll = 0;
+        app->list_scroll = app->list_scroll_g[app->list_group];
         return;
     }
     if (id >= HIT_PLUGLIST && id < HIT_PLUGLIST + PLUGIN_COUNT) {
         app->overlay = OV_NONE;
+        app->list_last_tool = (int16_t)(id - HIT_PLUGLIST);
         plugin_enter(plugins[id - HIT_PLUGLIST]);
         return;
     }
@@ -1923,7 +1953,7 @@ static void shot_row(int y, uint16_t *row) {
 /* Saved to the SD card as /screenshots/esp-sdr_NNN.png and, when a PC is
  * listening on USB, also sent to tools/cyd_screenshot.py as one hex line per
  * row of big-endian RGB565. */
-static void take_screenshot_to(bool sd) {
+static void take_screenshot_to(bool sd, bool overlays) {
     static uint16_t row[W];
     static char hex[W * 4 + 1];
     static const char digits[] = "0123456789abcdef";
@@ -1931,7 +1961,7 @@ static void take_screenshot_to(bool sd) {
     app->paused = false; /* the picture shows the view, not the PAUSED label */
     app->msg_until_ms = 0;
     overlay_t ov = app->overlay;
-    app->overlay = OV_NONE;
+    if (!overlays) app->overlay = OV_NONE; /* the view, not the menu that took the picture */
     build_ui();
     app->paused = paused;
     app->overlay = ov;
@@ -1966,7 +1996,7 @@ static void take_screenshot_to(bool sd) {
 }
 
 static void take_screenshot(void) {
-    take_screenshot_to(true);
+    take_screenshot_to(true, false);
 }
 
 /* ---------- USB commands ----------
@@ -1980,6 +2010,7 @@ static void take_screenshot(void) {
  *   get <path>   send a file from the SD card (hex lines, CRC-32 at the end)
  *   tap <x> <y>  tap the screen there
  *   info         version, plugin, frequency
+ *   shot ui      screenshot with the open LIST / popup / keypad
  *   ident <mhz> [save]  identify a signal as the FPV plugin does
  *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
  *   identcell <cell>    FPV VIDEO scan: identify that cell (A7) now, busy or not
@@ -2314,7 +2345,8 @@ static void usb_command(char *line) {
     if (!cmd) return;
     char *a1 = strtok(NULL, " \t\r"), *a2 = strtok(NULL, " \t\r");
     if (!strcmp(cmd, "shot") || !strcmp(cmd, "shotsd")) {
-        take_screenshot_to(!strcmp(cmd, "shotsd"));
+        /* "shot ui": with LIST, popups and keypad as they are on the screen */
+        take_screenshot_to(!strcmp(cmd, "shotsd"), a1 && !strcmp(a1, "ui"));
     } else if (!strcmp(cmd, "ls")) {
         usb_reply_ls(a1 ? a1 : "");
     } else if (!strcmp(cmd, "get") && a1) {
@@ -2626,6 +2658,7 @@ void cyd_app_run(void) {
     app->tuned_mhz = app->target_mhz = app->band_freq[app->band];
     app->overlay = OV_NONE;
     app->hit_pressed = HIT_NONE;
+    app->list_last = app->list_last_tool = -1;
     sdr_tune(app->tuned_mhz);
     apply_bandwidth();
     apply_gain();

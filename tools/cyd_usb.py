@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Talk to ESP-SDR on the NM-CYD-C5 over its native USB port.
 
-    python cyd_usb.py COM12 shot [file.png]        screenshot of the screen now
+    python cyd_usb.py COM12 shot [file.png] [ui]   screenshot of the screen now ("ui": with the
+        open LIST, popup or keypad, which plain shots leave out)
     python cyd_usb.py COM12 ls [dir]               list the SD card
     python cyd_usb.py COM12 get <path> [out]       copy one file off the SD card
     python cyd_usb.py COM12 getdir <dir> [outdir]  copy a whole directory (e.g. screenshots, radar)
@@ -104,8 +105,8 @@ def save_png(shot, path):
     print("saved", path, flush=True)
 
 
-def cmd_shot(b, out):
-    b.send("shot")
+def cmd_shot(b, out, ui=False):
+    b.send("shot ui" if ui else "shot")
     sc = ShotCollector()
     for t in b.lines(8):
         shot = sc.feed(t)
@@ -248,7 +249,9 @@ def main():
     a = ap.parse_args()
     b = Board(a.port)
     if a.command == "shot":
-        return cmd_shot(b, a.args[0] if a.args else None)
+        ui = "ui" in a.args
+        names = [x for x in a.args if x != "ui"]
+        return cmd_shot(b, names[0] if names else None, ui)
     if a.command == "ls":
         entries = cmd_ls(b, a.args[0] if a.args else "")
         if entries is None:

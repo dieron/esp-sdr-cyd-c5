@@ -52,7 +52,7 @@ Toolbar:
 | GAIN | AGC, or a fixed receiver gain index from 10 up to the chip's maximum |
 | PEAK | Peak hold on/off (yellow trace) |
 | BAND | 2.4 GHz ↔ 5 GHz. Each band remembers its last frequency. |
-| LIST | Presets in three tabs: 2.4 GHz, 5 GHz, cellular and more |
+| LIST | Presets in three tabs: 2.4 GHz, 5 GHz, cellular and more, plus TOOLS. It opens as you left it: same tab, each tab at its scroll position, the last preset or tool you picked marked |
 | MENU | Pause, screenshot, marker to peak, display range 40/65/90 dB, waterfall speed, backlight, flip screen, touch calibration, help |
 
 The **BOOT** key: tap to pause, hold 1 s for a screenshot, hold 4 s for touch
@@ -61,7 +61,8 @@ calibration.
 Settings and the touch calibration survive power cycles (NVS). So does the
 screen: after a power cycle the board comes back where it was, on the
 spectrum (with its marker) or in FPV VIDEO (scan, or watching the same
-channel with the same fine tune and SIM switch) or RADAR (SIM switch). It is
+channel with the same fine tune and SIM switch) or RADAR (SIM switch), and
+the LIST keeps its tab, scroll and last choice. It is
 saved 3 s after a change. If a restored tool crashes at start, the next start
 skips the restore once and shows the spectrum.
 
@@ -202,6 +203,7 @@ on the native USB port:
 
 ```
 python tools/cyd_usb.py COM12 shot [file.png]       screenshot now
+python tools/cyd_usb.py COM12 shot l.png ui         with the open LIST / popup / keypad
 python tools/cyd_usb.py COM12 log [dir]             copy the evidence log (flash)
 python tools/cyd_usb.py COM12 logclear              empty it
 python tools/cyd_usb.py COM12 ls [dir]              list the SD card

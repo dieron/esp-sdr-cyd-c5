@@ -39,6 +39,11 @@
   marker are saved in NVS ("screen", apart from the settings) 3 s after a
   change and restored at start. A restore that does not last 10 s is skipped
   at the next start. Tested with resets.
+* **LIST opens as it was left:** the same tab, each tab's scroll position and
+  the last preset or tool chosen (marked); kept over a power cycle too (the
+  screen record is now "SCR2", so the first start after updating does not
+  restore). Tested on the board, with a reset. USB `shot ui` keeps the open
+  LIST, popup or keypad in the screenshot.
 * The OFDM refine step uses the whole snapshot (was the first half), and the
   reported prefix correlation is the one the test passed; identified cells
   keep their label in the sweep too while the result is fresh.
