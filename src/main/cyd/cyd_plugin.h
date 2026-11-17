@@ -40,7 +40,12 @@ typedef struct {
     void (*build)(void);
     void (*render_row)(int y, uint16_t *row);
     void (*tap)(int id, int x, int y);
+    /* optional: the view to bring back after a power cycle (mode, cell, ...),
+     * at most PLUG_STATE_MAX bytes; state_load runs right after start() */
+    size_t (*state_save)(uint8_t *buf, size_t n);
+    void (*state_load)(const uint8_t *buf, size_t n);
 } plugin_t;
+#define PLUG_STATE_MAX 24
 
 /* ---------- services of the host (cyd_app.c) ---------- */
 
@@ -81,4 +86,4 @@ int cyd_db4(uint64_t p);
 extern const plugin_t plugin_fpv;
 extern const plugin_t plugin_radar;
 /* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
-bool fpv_ident_request(const char *cell);
+bool fpv_ident_request(const char *cell, bool from_phone);

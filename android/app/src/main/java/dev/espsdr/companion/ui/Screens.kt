@@ -73,11 +73,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.espsdr.companion.data.AppState
+import dev.espsdr.companion.data.CheckState
 import dev.espsdr.companion.data.HitEntity
 import dev.espsdr.companion.data.LinkState
 import dev.espsdr.companion.data.LinkStatus
 import dev.espsdr.companion.data.LogEntity
 import dev.espsdr.companion.data.Prefs
+import dev.espsdr.companion.protocol.FpvBands
 import dev.espsdr.companion.protocol.HitClass
 import dev.espsdr.companion.protocol.Proto
 import dev.espsdr.companion.service.CompanionService
@@ -164,6 +166,69 @@ private fun KV(k: String, v: String) {
 @Composable
 private fun Dot(color: Color, size: Int = 12) {
     Box(Modifier.size(size.dp).background(color, CircleShape))
+}
+
+/** A small selectable box (band letter or channel number). */
+@Composable
+private fun Pick(label: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(6.dp)
+    Box(
+        Modifier
+            .size(32.dp)
+            .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent, shape)
+            .border(1.dp, MaterialTheme.colorScheme.outline, shape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+/** Ask the board's FPV VIDEO scan to identify one channel now (REQ_IDENT_CELL). */
+@Composable
+private fun CellCheckSection(running: Boolean, haveBoard: Boolean, now: Long) {
+    val ctx = LocalContext.current
+    val check by AppState.cellCheck.collectAsStateWithLifecycle()
+    var band by remember { mutableStateOf(check?.band ?: 'A') }
+    var channel by remember { mutableIntStateOf(check?.channel ?: 1) }
+    Section("Check a channel") {
+        Text(
+            "The board's FPV VIDEO scan identifies one channel now: Wi-Fi or not, OFDM, width. " +
+                "The board must show the FPV VIDEO scan screen; the answer comes within a few link windows.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            for (b in FpvBands.ROWS) Pick(b.toString(), b == band) { band = b }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            for (c in 1..8) Pick(c.toString(), c == channel) { channel = c }
+        }
+        val mhz = FpvBands.mhz(band, channel)
+        val busy = check?.state.let { it == CheckState.WAITING || it == CheckState.SENT || it == CheckState.RUNNING }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = running && haveBoard && mhz != null, onClick = { CompanionService.identCell(ctx, "$band$channel") }) {
+                Text(if (busy) "Check $band$channel instead" else "Check $band$channel ($mhz MHz)")
+            }
+        }
+        if (!running || !haveBoard) {
+            Text("Needs a board and logging on.", style = MaterialTheme.typography.bodySmall)
+        }
+        val c = check
+        if (c != null) {
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            KV("Channel", "${c.cell}, ${c.mhz} MHz")
+            val slow = c.state == CheckState.RUNNING && now - c.sinceMs > 90_000
+            KV("State", if (slow) "No answer yet: is the board still on the scan screen?" else c.state.label)
+            KV("Since", ago(c.sinceMs, now))
+            c.text?.let { KV(if (c.state == CheckState.DONE) "Result" else "Why", it) }
+            c.levelDb?.let { KV("Level", "${signedDb(it)} over the floor") }
+        }
+    }
 }
 
 private fun toneColor(t: LinkStatus.Tone) = when (t) {
@@ -295,6 +360,8 @@ fun StatusScreen(totalHits: Int) {
                 }
             }
         }
+
+        CellCheckSection(running = running, haveBoard = boardAddress != null, now = now)
 
         Section("Logging") {
             Row(verticalAlignment = Alignment.CenterVertically) {

@@ -9,6 +9,8 @@ import dev.espsdr.companion.protocol.HitCodec
 import dev.espsdr.companion.protocol.HitPlacer
 import dev.espsdr.companion.protocol.PhonePosition
 import dev.espsdr.companion.protocol.Proto
+import dev.espsdr.companion.protocol.ReqCodec
+import dev.espsdr.companion.protocol.FpvBands
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,6 +24,7 @@ import org.junit.Test
  * struct module (little-endian), independently of the Kotlin code:
  *   FIX  struct '<BBiihHIH'          (20 bytes)
  *   HIT  struct '<BBHHHBBBbIiiHHHH'  (32 bytes)
+ *   REQ  struct '<BBH'               (4 bytes)
  */
 class ProtocolTest {
 
@@ -146,6 +149,31 @@ class ProtocolTest {
         assertEquals(3, h.fixGapS)
         assertEquals(87, h.detail1)
         assertEquals(0, h.detail2)
+    }
+
+    // ---- REQ ----
+
+    @Test
+    fun reqIdentCell() {
+        // struct.pack('<BBH', 1, 1, ord('A') | 7 << 8)
+        assertEquals("01014107", ReqCodec.encode(ReqCodec.identCell('A', 7)).hex())
+        assertEquals(5745, FpvBands.mhz('A', 7))
+        assertEquals(5362, FpvBands.mhz('L', 1))
+        assertNull(FpvBands.mhz('Z', 1))
+        assertNull(FpvBands.mhz('A', 9))
+    }
+
+    @Test
+    fun hitRequestedBitIsSplitFromSource() {
+        // The board's answer to identcell A7: source 0x41, class 4, Wi-Fi verdict 2, no OFDM, no position.
+        val h = HitCodec.decode(hex("01410100300071164107040000000000ffffff7fffffff7fffffffff00020000"))!!
+        assertEquals(Proto.SOURCE_FPV, h.source)
+        assertTrue(h.requested)
+        assertFalse(h.sim)
+        assertEquals('A', h.band)
+        assertEquals(7, h.channel)
+        assertEquals("not Wi-Fi (weak Wi-Fi near), no OFDM found", HitClass.digitalDetails(h.detail1, h.detail2))
+        assertEquals("no Wi-Fi channel here, no OFDM found", HitClass.digitalDetails(6 shl 8, 0))
     }
 
     @Test

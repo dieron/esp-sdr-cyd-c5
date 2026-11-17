@@ -56,6 +56,7 @@ So the phone must:
 | CMD | `c5d70003-5d2b-4f3a-9e61-0b1e5f7a3c42` | notify | board → phone |
 | HIT | `c5d70004-5d2b-4f3a-9e61-0b1e5f7a3c42` | indicate | board → phone |
 | INFO | `c5d70005-5d2b-4f3a-9e61-0b1e5f7a3c42` | read | board → phone |
+| REQ | `c5d70006-5d2b-4f3a-9e61-0b1e5f7a3c42` | write | phone → board (firmware 0.5.0+) |
 
 All integers are **little-endian**. Unknown trailing bytes must be ignored
 (so later versions can append fields); a record shorter than its version's
@@ -93,9 +94,35 @@ and the time set, so the board gets a clock.
 | --- | --- | --- |
 | 1 | FIX_NOW: write a fresh FIX | — |
 | 2 | STREAM: write a FIX every N seconds while connected | N, seconds; 0 = stop |
+| 3 | REQ_REPLY: the answer to a REQ | REQ op << 8 \| status (below) |
 
 Until the board sends STREAM, the phone writes a FIX every 5 s while
 connected. Unknown ops are ignored.
+
+### REQ (phone → board, write with response, 4 bytes)
+
+A request for the board to do something now. The phone writes it after
+subscribing to CMD and HIT and **before** its FIX: the board keeps the window
+open until it has answered with CMD REQ_REPLY in the same window. A request
+waits on the phone for the next window; a board without this characteristic
+(firmware before 0.5.0) cannot take requests.
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | u8 | version = 1 |
+| 1 | u8 | op |
+| 2 | u16 | argument |
+
+| op | Meaning | Argument |
+| --- | --- | --- |
+| 1 | IDENT_CELL: FPV VIDEO identifies one band-table cell now, busy or not | band letter, ASCII (bits 0-7), channel 1-8 (bits 8-15) |
+
+REQ_REPLY status: 0 accepted, 1 not ready (FPV VIDEO is not open on its scan
+screen), 2 bad argument (no such cell), 3 unknown op. For IDENT_CELL the
+result follows as a HIT of class 4 with source bit 6 set (about 2 s later,
+in a following window), sent whatever the identification found (Wi-Fi
+included) and whatever the level: a check on demand, not a find. The phone
+should show it as the answer, not store it with the hits.
 
 ### HIT (board → phone, indicate, 32 bytes)
 
@@ -107,7 +134,7 @@ phone must de-duplicate on (boot, seq).
 | Offset | Type | Field |
 | --- | --- | --- |
 | 0 | u8 | version = 1 |
-| 1 | u8 | source: 1 = FPV VIDEO, 2 = RADAR; bit 7 set = the board's simulator was on (test data, not a real signal) |
+| 1 | u8 | source: 1 = FPV VIDEO, 2 = RADAR; bit 7 set = the board's simulator was on (test data, not a real signal); bit 6 set = the answer to a REQ (see REQ) |
 | 2 | u16 | seq: hit number since boot |
 | 4 | u16 | boot: board boot counter (with seq, a unique key) |
 | 6 | u16 | frequency, MHz |
@@ -138,8 +165,10 @@ For class 4 both details are 0 when the board did not identify the signal
 (beacons), 4 strong Wi-Fi frames without beacons, 5 OpenIPC / wfb-ng frames
 (digital FPV video), 6 no Wi-Fi channel covers the frequency. Symbol lengths:
 3.2 µs = Wi-Fi 802.11a/n/ac, 12.8 µs = Wi-Fi 6 data, 66.7 µs = LTE-like. The
-board sends no hit for cells it found to be Wi-Fi (3, 4). Adding these fields
-did not change the version: they were 0 before.
+board sends no hit for cells it found to be Wi-Fi (3, 4), except as the answer
+to a REQ. Adding these fields, REQ, CMD op 3 and source bit 6 did not change
+the version: older phones ignore unknown ops and never write REQ, and the
+board sets bit 6 only for a phone that asked.
 
 When a HIT has no position (latitude 0x7FFFFFFF) or its FIX is older than
 30 s, the phone may place it at its own position at receipt and mark it as
@@ -164,4 +193,5 @@ version can require bonding (LE Secure Connections) for FIX and HIT.
 ## Testing without a phone
 
 `tools/ble_fake_phone.py` (Python, `bleak`) plays the phone from a PC with
-Bluetooth: it connects, writes fixes along a fake walk and prints the hits.
+Bluetooth: it connects, writes fixes along a fake walk and prints the hits;
+`--identcell A7` writes a REQ IDENT_CELL first.

@@ -13,7 +13,11 @@ typedef struct {
     uint32_t age_ms;   /* age of the position now (receipt age + phone's age) */
 } gps_fix_t;
 
-enum { HIT_SRC_FPV = 1, HIT_SRC_RADAR = 2, HIT_SIM = 0x80 /* or-ed into source: the simulator was on */ };
+enum { HIT_SRC_FPV = 1, HIT_SRC_RADAR = 2, HIT_REQ = 0x40 /* or-ed into source: asked for by the phone (REQ) */,
+       HIT_SIM = 0x80 /* or-ed into source: the simulator was on */ };
+/* REQ ops (phone -> board) and reply status (CMD op 3) */
+enum { REQ_IDENT_CELL = 1 };
+enum { REQ_OK = 0, REQ_NOT_READY = 1, REQ_BAD = 2, REQ_UNKNOWN = 3 };
 enum { HIT_PAL = 1, HIT_NTSC, HIT_FM, HIT_DIGITAL, HIT_BURSTS, HIT_RADAR };
 
 typedef struct {
@@ -33,6 +37,10 @@ bool gps_get(gps_fix_t *out);
 uint32_t gps_utc_now(void);
 /* Ask the phone for a fresh fix (no-op when not connected). */
 void ble_request_fix(void);
+/* A request the phone wrote to REQ (op, argument), once; the app task answers
+ * with ble_request_reply() while the window is open (it stays open until then). */
+bool ble_take_request(uint8_t *op, uint16_t *arg);
+void ble_request_reply(uint8_t op, uint8_t status);
 /* Queue a hit for the phone; stamps time and the current position. */
 void ble_hit(const ble_hit_t *h);
 /* "utc,lat,lon,acc_m" for CSV logs, fields empty when unknown. */

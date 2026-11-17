@@ -33,6 +33,8 @@ import com.google.android.gms.location.Priority
 import dev.espsdr.companion.R
 import dev.espsdr.companion.ble.BoardLink
 import dev.espsdr.companion.data.AppState
+import dev.espsdr.companion.data.CellCheck
+import dev.espsdr.companion.data.CheckState
 import dev.espsdr.companion.data.CompanionDb
 import dev.espsdr.companion.data.Counters
 import dev.espsdr.companion.data.FixSent
@@ -51,6 +53,8 @@ import dev.espsdr.companion.protocol.HitCodec
 import dev.espsdr.companion.protocol.HitPlacer
 import dev.espsdr.companion.protocol.PhonePosition
 import dev.espsdr.companion.protocol.Proto
+import dev.espsdr.companion.protocol.ReqCodec
+import dev.espsdr.companion.protocol.FpvBands
 import dev.espsdr.companion.ui.MainActivity
 import dev.espsdr.companion.ui.Permissions
 import kotlinx.coroutines.launch
@@ -96,6 +100,17 @@ class CompanionService : Service(), BoardLink.Listener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_IDENT_CELL -> {
+                val cell = intent.getStringExtra(EXTRA_CELL).orEmpty()
+                val band = cell.firstOrNull() ?: ' '
+                val ch = cell.drop(1).toIntOrNull() ?: 0
+                val mhz = FpvBands.mhz(band, ch)
+                if (!AppState.serviceRunning.value || mhz == null) return START_NOT_STICKY
+                AppState.cellCheck.value = CellCheck(band, ch, mhz, CheckState.WAITING, System.currentTimeMillis())
+                log("req", "check $cell ($mhz MHz) queued for the next link window")
+                link.requestNow()
+                return START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 prefs.enabled = false
                 log("service", "stopped by user")
@@ -376,6 +391,10 @@ class CompanionService : Service(), BoardLink.Listener {
             log("error", "HIT dropped (${raw.size} bytes, version ${raw.firstOrNull() ?: "?"})")
             return
         }
+        if (hit.requested) {
+            onRequestedHit(hit)
+            return
+        }
         val now = System.currentTimeMillis()
         val placement = HitPlacer.place(hit, ::phoneAt, phoneNow())
         val board = prefs.boardAddress ?: "?"
@@ -422,6 +441,50 @@ class CompanionService : Service(), BoardLink.Listener {
         }
     }
 
+    // ------------------------------------------------------- cell check (REQ)
+
+    private fun setCheck(state: CheckState, text: String? = null, levelDb: Int? = null) {
+        val c = AppState.cellCheck.value ?: return
+        AppState.cellCheck.value = c.copy(state = state, sinceMs = System.currentTimeMillis(), text = text, levelDb = levelDb)
+    }
+
+    override fun pendingRequest(): ByteArray? {
+        val c = AppState.cellCheck.value ?: return null
+        return if (c.state == CheckState.WAITING) ReqCodec.encode(ReqCodec.identCell(c.band, c.channel)) else null
+    }
+
+    override fun onRequestWritten(ok: Boolean, status: Int) {
+        val c = AppState.cellCheck.value ?: return
+        when {
+            ok -> {
+                setCheck(CheckState.SENT)
+                log("req", "check ${c.cell} sent")
+            }
+            status == -1 -> {
+                setCheck(CheckState.FAILED, "The board's firmware is too old (needs 0.5.0 with REQ)")
+                log("req", "check ${c.cell}: the board has no REQ characteristic")
+            }
+            else -> log("req", "check ${c.cell}: write failed (status $status), trying again next window")
+        }
+    }
+
+    override fun onRequestReply(op: Int, status: Int) {
+        val c = AppState.cellCheck.value
+        log("req", "board answer to request $op: ${ReqCodec.statusText(status)}")
+        if (c == null || op != Proto.REQ_IDENT_CELL) return
+        if (status == Proto.REQ_OK) setCheck(CheckState.RUNNING)
+        else setCheck(CheckState.REFUSED, ReqCodec.statusText(status).replaceFirstChar { it.uppercase() })
+    }
+
+    /** The board's answer to a cell check: shown on the Status screen and logged, not stored as a find. */
+    private fun onRequestedHit(hit: dev.espsdr.companion.protocol.Hit) {
+        val cell = "${hit.band ?: '?'}${hit.channel}"
+        val text = HitClass.digitalDetails(hit.detail1, hit.detail2) ?: "nothing identified"
+        log("req", "check $cell ${hit.freqMhz} MHz: $text, ${signed(hit.levelDb)} dB over the floor" + if (hit.sim) " (SIM)" else "")
+        val c = AppState.cellCheck.value ?: return
+        if (c.band == hit.band && c.channel == hit.channel) setCheck(CheckState.DONE, text, hit.levelDb)
+    }
+
     override fun onInfo(text: String) {
         AppState.info.value = text
         log("info", text)
@@ -466,6 +529,8 @@ class CompanionService : Service(), BoardLink.Listener {
     companion object {
         const val ACTION_START = "dev.espsdr.companion.START"
         const val ACTION_STOP = "dev.espsdr.companion.STOP"
+        const val ACTION_IDENT_CELL = "dev.espsdr.companion.IDENT_CELL"
+        const val EXTRA_CELL = "cell"
         private const val CHANNEL = "link"
         private const val NOTIF_ID = 1
         private const val TRACK_KEEP_MS = 2 * 3600 * 1000L
@@ -477,6 +542,11 @@ class CompanionService : Service(), BoardLink.Listener {
 
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, CompanionService::class.java).setAction(ACTION_STOP))
+        }
+
+        /** Ask the board's FPV VIDEO scan to identify one cell (e.g. "A7") in the next link window. */
+        fun identCell(ctx: Context, cell: String) {
+            ctx.startService(Intent(ctx, CompanionService::class.java).setAction(ACTION_IDENT_CELL).putExtra(EXTRA_CELL, cell))
         }
     }
 }

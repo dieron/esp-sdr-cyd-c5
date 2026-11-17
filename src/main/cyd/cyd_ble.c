@@ -33,6 +33,7 @@ static const ble_uuid128_t uuid_fix = UUID_C5D7(0x0002);
 static const ble_uuid128_t uuid_cmd = UUID_C5D7(0x0003);
 static const ble_uuid128_t uuid_hit = UUID_C5D7(0x0004);
 static const ble_uuid128_t uuid_info = UUID_C5D7(0x0005);
+static const ble_uuid128_t uuid_req = UUID_C5D7(0x0006);
 
 #define HITQ 64
 #define HIT_LEN 32
@@ -45,6 +46,10 @@ static volatile bool sub_cmd, sub_hit, started, synced, advertising, in_flight;
 static uint8_t own_addr_type;
 static char dev_name[16] = "ESP-SDR";
 static uint8_t cmd_seq;
+/* REQ from the phone, waiting for the app task (under lock) */
+static volatile bool req_pending;
+static uint8_t req_op;
+static uint16_t req_arg;
 
 /* Last FIX, under lock. */
 static struct {
@@ -125,6 +130,18 @@ static int access_cb(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt
         on_fix(b, len);
         return 0;
     }
+    if (which == 6 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint8_t b[16];
+        uint16_t len = 0;
+        ble_hs_mbuf_to_flat(ctxt->om, b, sizeof(b), &len);
+        if (len < 4 || b[0] < 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        portENTER_CRITICAL(&lock);
+        req_op = b[1];
+        req_arg = get16(b + 2);
+        req_pending = true;
+        portEXIT_CRITICAL(&lock);
+        return 0;
+    }
     if (which == 5 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         char s[40];
         int n = snprintf(s, sizeof(s), "ESP-SDR-C5 %s proto 1", FW_VERSION);
@@ -146,6 +163,7 @@ static const struct ble_gatt_svc_def svcs[] = {
                 {.uuid = &uuid_hit.u, .access_cb = access_cb, .arg = (void *)4, .flags = BLE_GATT_CHR_F_INDICATE,
                  .val_handle = &h_hit},
                 {.uuid = &uuid_info.u, .access_cb = access_cb, .arg = (void *)5, .flags = BLE_GATT_CHR_F_READ},
+                {.uuid = &uuid_req.u, .access_cb = access_cb, .arg = (void *)6, .flags = BLE_GATT_CHR_F_WRITE},
                 {0},
             },
     },
@@ -364,6 +382,20 @@ uint32_t gps_utc_now(void) {
 
 void ble_request_fix(void) { send_cmd(1, 0); }
 
+bool ble_take_request(uint8_t *op, uint16_t *arg) {
+    portENTER_CRITICAL(&lock);
+    bool have = req_pending;
+    if (have) {
+        *op = req_op;
+        *arg = req_arg;
+        req_pending = false;
+    }
+    portEXIT_CRITICAL(&lock);
+    return have;
+}
+
+void ble_request_reply(uint8_t op, uint8_t status) { send_cmd(3, (uint16_t)(op << 8 | status)); }
+
 void ble_hit(const ble_hit_t *h) {
     if (!q) return;
     uint8_t b[HIT_LEN] = {0};
@@ -478,7 +510,7 @@ bool ble_link_done(void) {
     pump(); /* a failed indication is retried here */
     if (t > win_max_ms) return true;
     if (conn == CONN_NONE) return t > win_adv_ms || (n_conn != win_conn0 && t > 300); /* came and went */
-    if (n_fix == win_fix0 || (sub_hit && q_count > 0)) return false;
+    if (n_fix == win_fix0 || (sub_hit && q_count > 0) || req_pending) return false;
     if (!win_done_ms) win_done_ms = now;
     return now - win_done_ms > WIN_LINGER_MS;
 }

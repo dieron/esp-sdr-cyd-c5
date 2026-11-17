@@ -129,9 +129,9 @@ typedef struct {
     uint32_t sweep_ms;
     unsigned sweeps;
     /* identification in progress */
-    bool id_on, id_forced;
+    bool id_on, id_forced, id_phone;
     int id_r, id_k, id_step, id_level_db, id_nfiles;
-    volatile bool force_on; /* USB "identcell": identify this cell next */
+    volatile bool force_on, force_phone; /* USB "identcell" or the phone: identify this cell next */
     int force_r, force_k;
     unsigned id_mhz;
     uint16_t id_seq;
@@ -410,6 +410,7 @@ static void ident_begin(int r, int k, unsigned mhz, int step, bool forced) {
     chres_t *e = &st->res[r][k];
     st->id_on = true;
     st->id_forced = forced;
+    st->id_phone = false;
     st->id_r = r;
     st->id_k = k;
     st->id_mhz = mhz;
@@ -423,13 +424,14 @@ static void ident_begin(int r, int k, unsigned mhz, int step, bool forced) {
 /* USB "identcell A7": identify one cell now, busy or not, to test the
  * identification and its details panel without a transmitter. The result
  * labels the cell WIFI or DIGITAL so a tap opens the panel; no hit is sent. */
-bool fpv_ident_request(const char *cell) {
+bool fpv_ident_request(const char *cell, bool from_phone) {
     if (!st || st->mode != M_SCAN || !cell || strlen(cell) != 2) return false;
     const char *rp = memchr(row_names, cell[0] & ~0x20, ROWS);
     int k = cell[1] - '1';
     if (!rp || k < 0 || k >= COLS) return false;
     st->force_r = (int)(rp - row_names);
     st->force_k = k;
+    st->force_phone = from_phone;
     st->force_on = true;
     return true;
 }
@@ -491,6 +493,14 @@ static void ident_finish(void) {
              st->sim ? ",sim" : "");
     ui_log_append("fpv_ident.csv", line);
     if (e->cls == CL_DIGITAL && !st->id_forced) maybe_hit(st->id_r, st->id_k, e, 0);
+    if (st->id_forced && st->id_phone) { /* the answer to the phone's request, whatever it found */
+        int db = st->id_level_db;
+        ble_hit_t h = {.source = HIT_SRC_FPV | HIT_REQ | (st->sim ? HIT_SIM : 0), .cls = HIT_DIGITAL,
+                       .mhz = chan_mhz[st->id_r][st->id_k], .band = row_names[st->id_r],
+                       .chan = (uint8_t)(st->id_k + 1), .level_db = (int8_t)(db > 127 ? 127 : db < -128 ? -128 : db),
+                       .detail1 = fpv_ident_detail1(&st->id), .detail2 = fpv_ident_detail2(&st->id)};
+        ble_hit(&h);
+    }
 }
 
 static void ident_process(const uint32_t *w, const plug_capture_t *c) {
@@ -676,6 +686,7 @@ static bool fpv_plan(plug_capture_t *c) {
     if (st->force_on && !st->id_on) {
         st->force_on = false;
         ident_begin(st->force_r, st->force_k, chan_mhz[st->force_r][st->force_k], 0, true);
+        st->id_phone = st->force_phone;
     }
     if (st->id_on) {
         c->mhz = st->id_mhz;
@@ -1150,6 +1161,31 @@ static void fpv_tap(int id, int x, int y) {
     }
 }
 
+/* ---------- power cycle ---------- */
+
+/* version, mode, watched row and column, fine tune, scope | sim << 1 */
+static size_t fpv_state_save(uint8_t *b, size_t n) {
+    if (n < 6) return 0;
+    b[0] = 1;
+    b[1] = (uint8_t)st->mode;
+    b[2] = (uint8_t)st->wr;
+    b[3] = (uint8_t)st->wc;
+    b[4] = (uint8_t)(int8_t)st->fine;
+    b[5] = (uint8_t)(st->scope | st->sim << 1);
+    return 6;
+}
+
+static void fpv_state_load(const uint8_t *b, size_t n) {
+    if (n < 6 || b[0] != 1) return;
+    st->scope = b[5] & 1;
+    st->sim = (b[5] & 2) != 0;
+    if (b[1] == M_WATCH && b[2] < ROWS && b[3] < COLS) {
+        watch_enter(b[2], b[3]);
+        int f = (int8_t)b[4];
+        st->fine = f < -5 ? -5 : f > 5 ? 5 : f;
+    }
+}
+
 const plugin_t plugin_fpv = {
     .name = "FPV VIDEO",
     .note = "5.8G ANALOG FIND",
@@ -1161,4 +1197,6 @@ const plugin_t plugin_fpv = {
     .build = fpv_build,
     .render_row = fpv_render_row,
     .tap = fpv_tap,
+    .state_save = fpv_state_save,
+    .state_load = fpv_state_load,
 };

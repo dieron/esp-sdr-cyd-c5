@@ -51,10 +51,10 @@ index bb82010..fac4d8f 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..d990ec1
+index 0000000..29b4d4d
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2614 @@
+@@ -0,0 +1,2729 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -1305,6 +1305,105 @@ index 0000000..d990ec1
 +    return ok;
 +}
 +
++/* ---------- the screen to bring back after a power cycle ----------
++ * Its own NVS record ("screen"), so "cfg" (and the touch calibration in it)
++ * keeps its layout. Saved SAVE_DELAY_MS after the last change. A restore
++ * that does not survive SCR_SURVIVE_MS (a crash in a plugin at start) is not
++ * tried again: "scr_try" is set before it and cleared once it has lasted. */
++#define SCR_MAGIC 0x53435231u /* "SCR1" */
++#define SCR_SURVIVE_MS 10000
++typedef struct {
++    uint32_t magic;
++    uint8_t plugin;   /* 0 = the spectrum, else index + 1 in plugins[] */
++    uint8_t plug_len; /* bytes of plug[] the plugin wrote */
++    uint8_t pad[2];
++    int64_t marker_khz;
++    uint8_t plug[PLUG_STATE_MAX];
++} screen_t;
++static screen_t scr_saved, scr_pending;
++static int64_t scr_changed_ms;
++static bool scr_try_set;
++
++static void screen_now(screen_t *s) {
++    memset(s, 0, sizeof(*s));
++    s->magic = SCR_MAGIC;
++    for (unsigned i = 0; i < sizeof(plugins) / sizeof(plugins[0]); i++)
++        if (plugins[i] == app->plugin) s->plugin = (uint8_t)(i + 1);
++    s->marker_khz = app->marker_khz;
++    if (app->plugin && app->plugin->state_save) {
++        size_t n = app->plugin->state_save(s->plug, sizeof(s->plug));
++        s->plug_len = (uint8_t)(n > sizeof(s->plug) ? sizeof(s->plug) : n);
++    }
++}
++
++static void screen_write(const screen_t *s, int try_flag) {
++    lcd_wait_idle(); /* no SPI interrupts while the flash cache is off */
++    nvs_handle_t h;
++    if (nvs_open("espsdr", NVS_READWRITE, &h) != ESP_OK) return;
++    if (s) nvs_set_blob(h, "screen", s, sizeof(*s));
++    if (try_flag >= 0) nvs_set_u8(h, "scr_try", (uint8_t)try_flag);
++    nvs_commit(h);
++    nvs_close(h);
++}
++
++/* every frame: save the screen once it has stayed changed for a while */
++static void screen_poll(void) {
++    int64_t t = now_ms();
++    if (scr_try_set && t > SCR_SURVIVE_MS) {
++        scr_try_set = false;
++        screen_write(NULL, 0);
++    }
++    screen_t s;
++    screen_now(&s);
++    if (memcmp(&s, &scr_pending, sizeof(s))) {
++        scr_pending = s;
++        scr_changed_ms = t;
++    }
++    if (memcmp(&scr_pending, &scr_saved, sizeof(s)) && t - scr_changed_ms > SAVE_DELAY_MS) {
++        screen_write(&scr_pending, -1);
++        scr_saved = scr_pending;
++    }
++}
++
++static void plugin_enter(const plugin_t *p);
++
++static void screen_restore(void) {
++    screen_t s;
++    size_t len = sizeof(s);
++    uint8_t tries = 0;
++    bool ok = false;
++    nvs_handle_t h;
++    if (nvs_open("espsdr", NVS_READONLY, &h) == ESP_OK) {
++        ok = nvs_get_blob(h, "screen", &s, &len) == ESP_OK && len == sizeof(s) && s.magic == SCR_MAGIC;
++        nvs_get_u8(h, "scr_try", &tries);
++        nvs_close(h);
++    }
++    if (ok && tries) {
++        ESP_LOGW(TAG, "the last screen restore did not last: starting on the spectrum");
++        ok = false;
++    }
++    if (ok) {
++        bool plug = s.plugin && s.plugin <= sizeof(plugins) / sizeof(plugins[0]);
++        if (plug) {
++            screen_write(NULL, 1);
++            scr_try_set = true;
++        }
++        app->marker_khz = s.marker_khz;
++        if (plug) {
++            const plugin_t *p = plugins[s.plugin - 1];
++            plugin_enter(p);
++            if (app->plugin == p && p->state_load && s.plug_len)
++                p->state_load(s.plug, s.plug_len <= sizeof(s.plug) ? s.plug_len : sizeof(s.plug));
++        }
++        ESP_LOGI(TAG, "screen restored: %s", app->plugin ? app->plugin->name : "spectrum");
++    }
++    /* the NVS record stays as it was until the screen changes: a skipped
++     * restore is tried again at the next start */
++    if (tries && !scr_try_set) screen_write(NULL, 0);
++    screen_now(&scr_saved);
++    scr_pending = scr_saved;
++}
++
 +/* ---------- radio control ---------- */
 +
 +static void apply_gain(void) {
@@ -2311,7 +2410,7 @@ index 0000000..d990ec1
 +    } else if (!strcmp(cmd, "ident") && a1) {
 +        usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
 +    } else if (!strcmp(cmd, "identcell") && a1) {
-+        if (app->plugin != &plugin_fpv || !fpv_ident_request(a1))
++        if (app->plugin != &plugin_fpv || !fpv_ident_request(a1, false))
 +            printf("CYD-ERR identcell: open FPV VIDEO on its scan screen, cell like A7\n");
 +        else
 +            printf("CYD-OK identcell %s\n", a1);
@@ -2540,6 +2639,20 @@ index 0000000..d990ec1
 +    sdr_release();
 +    ble_link_open();
 +    while (!ble_link_done()) {
++        uint8_t op;
++        uint16_t arg;
++        if (ble_take_request(&op, &arg)) {
++            /* REQ_IDENT_CELL: argument = band letter | channel << 8 */
++            uint8_t st = REQ_UNKNOWN;
++            if (op == REQ_IDENT_CELL) {
++                char cell[3] = {(char)(arg & 0xff), (char)('0' + (arg >> 8)), 0};
++                bool ok_cell = (arg >> 8) >= 1 && (arg >> 8) <= 8 && strchr("ABEFRL", cell[0]) && cell[0];
++                st = !ok_cell ? REQ_BAD : app->plugin == &plugin_fpv && fpv_ident_request(cell, true) ? REQ_OK
++                                                                                                       : REQ_NOT_READY;
++            }
++            ESP_LOGI(TAG, "phone request %u arg 0x%04x: status %u", op, arg, st);
++            ble_request_reply(op, st);
++        }
 +        usb_poll();
 +        vTaskDelay(pdMS_TO_TICKS(10));
 +    }
@@ -2584,6 +2697,7 @@ index 0000000..d990ec1
 +    while (now_ms() - splash_ms < 2500) vTaskDelay(pdMS_TO_TICKS(20));
 +    if (!c->cal_ok) touch_calibrate();
 +    app->msg_until_ms = 0;
++    screen_restore();
 +    redraw_all = true;
 +
 +    int64_t last = esp_timer_get_time();
@@ -2648,6 +2762,7 @@ index 0000000..d990ec1
 +        }
 +        draw_frame();
 +        if (app->cfg_dirty && now_ms() - app->cfg_changed_ms > SAVE_DELAY_MS) settings_save_now();
++        screen_poll();
 +        int64_t t = esp_timer_get_time();
 +        float inst = 1e6f / (float)(t - last);
 +        app->fps = app->fps ? app->fps + 0.1f * (inst - app->fps) : inst;
@@ -2671,10 +2786,10 @@ index 0000000..d990ec1
 +}
 diff --git a/main/cyd/cyd_ble.c b/main/cyd/cyd_ble.c
 new file mode 100644
-index 0000000..ae6ea08
+index 0000000..55137cc
 --- /dev/null
 +++ b/main/cyd/cyd_ble.c
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,540 @@
 +/* Phone link over BLE (NimBLE, GATT peripheral). The companion app connects,
 + * writes FIX records (position and time) and receives HIT records by
 + * indication. Protocol: docs/ble-gps-protocol.md (version 1). */
@@ -2710,6 +2825,7 @@ index 0000000..ae6ea08
 +static const ble_uuid128_t uuid_cmd = UUID_C5D7(0x0003);
 +static const ble_uuid128_t uuid_hit = UUID_C5D7(0x0004);
 +static const ble_uuid128_t uuid_info = UUID_C5D7(0x0005);
++static const ble_uuid128_t uuid_req = UUID_C5D7(0x0006);
 +
 +#define HITQ 64
 +#define HIT_LEN 32
@@ -2722,6 +2838,10 @@ index 0000000..ae6ea08
 +static uint8_t own_addr_type;
 +static char dev_name[16] = "ESP-SDR";
 +static uint8_t cmd_seq;
++/* REQ from the phone, waiting for the app task (under lock) */
++static volatile bool req_pending;
++static uint8_t req_op;
++static uint16_t req_arg;
 +
 +/* Last FIX, under lock. */
 +static struct {
@@ -2802,6 +2922,18 @@ index 0000000..ae6ea08
 +        on_fix(b, len);
 +        return 0;
 +    }
++    if (which == 6 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
++        uint8_t b[16];
++        uint16_t len = 0;
++        ble_hs_mbuf_to_flat(ctxt->om, b, sizeof(b), &len);
++        if (len < 4 || b[0] < 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
++        portENTER_CRITICAL(&lock);
++        req_op = b[1];
++        req_arg = get16(b + 2);
++        req_pending = true;
++        portEXIT_CRITICAL(&lock);
++        return 0;
++    }
 +    if (which == 5 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
 +        char s[40];
 +        int n = snprintf(s, sizeof(s), "ESP-SDR-C5 %s proto 1", FW_VERSION);
@@ -2823,6 +2955,7 @@ index 0000000..ae6ea08
 +                {.uuid = &uuid_hit.u, .access_cb = access_cb, .arg = (void *)4, .flags = BLE_GATT_CHR_F_INDICATE,
 +                 .val_handle = &h_hit},
 +                {.uuid = &uuid_info.u, .access_cb = access_cb, .arg = (void *)5, .flags = BLE_GATT_CHR_F_READ},
++                {.uuid = &uuid_req.u, .access_cb = access_cb, .arg = (void *)6, .flags = BLE_GATT_CHR_F_WRITE},
 +                {0},
 +            },
 +    },
@@ -3041,6 +3174,20 @@ index 0000000..ae6ea08
 +
 +void ble_request_fix(void) { send_cmd(1, 0); }
 +
++bool ble_take_request(uint8_t *op, uint16_t *arg) {
++    portENTER_CRITICAL(&lock);
++    bool have = req_pending;
++    if (have) {
++        *op = req_op;
++        *arg = req_arg;
++        req_pending = false;
++    }
++    portEXIT_CRITICAL(&lock);
++    return have;
++}
++
++void ble_request_reply(uint8_t op, uint8_t status) { send_cmd(3, (uint16_t)(op << 8 | status)); }
++
 +void ble_hit(const ble_hit_t *h) {
 +    if (!q) return;
 +    uint8_t b[HIT_LEN] = {0};
@@ -3155,7 +3302,7 @@ index 0000000..ae6ea08
 +    pump(); /* a failed indication is retried here */
 +    if (t > win_max_ms) return true;
 +    if (conn == CONN_NONE) return t > win_adv_ms || (n_conn != win_conn0 && t > 300); /* came and went */
-+    if (n_fix == win_fix0 || (sub_hit && q_count > 0)) return false;
++    if (n_fix == win_fix0 || (sub_hit && q_count > 0) || req_pending) return false;
 +    if (!win_done_ms) win_done_ms = now;
 +    return now - win_done_ms > WIN_LINGER_MS;
 +}
@@ -3185,10 +3332,10 @@ index 0000000..ae6ea08
 +}
 diff --git a/main/cyd/cyd_ble.h b/main/cyd/cyd_ble.h
 new file mode 100644
-index 0000000..08e2ea6
+index 0000000..af63bb8
 --- /dev/null
 +++ b/main/cyd/cyd_ble.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,63 @@
 +/* Phone link over BLE: position and time from the companion app, hits back to
 + * it. Protocol: docs/ble-gps-protocol.md (version 1). */
 +#pragma once
@@ -3204,7 +3351,11 @@ index 0000000..08e2ea6
 +    uint32_t age_ms;   /* age of the position now (receipt age + phone's age) */
 +} gps_fix_t;
 +
-+enum { HIT_SRC_FPV = 1, HIT_SRC_RADAR = 2, HIT_SIM = 0x80 /* or-ed into source: the simulator was on */ };
++enum { HIT_SRC_FPV = 1, HIT_SRC_RADAR = 2, HIT_REQ = 0x40 /* or-ed into source: asked for by the phone (REQ) */,
++       HIT_SIM = 0x80 /* or-ed into source: the simulator was on */ };
++/* REQ ops (phone -> board) and reply status (CMD op 3) */
++enum { REQ_IDENT_CELL = 1 };
++enum { REQ_OK = 0, REQ_NOT_READY = 1, REQ_BAD = 2, REQ_UNKNOWN = 3 };
 +enum { HIT_PAL = 1, HIT_NTSC, HIT_FM, HIT_DIGITAL, HIT_BURSTS, HIT_RADAR };
 +
 +typedef struct {
@@ -3224,6 +3375,10 @@ index 0000000..08e2ea6
 +uint32_t gps_utc_now(void);
 +/* Ask the phone for a fresh fix (no-op when not connected). */
 +void ble_request_fix(void);
++/* A request the phone wrote to REQ (op, argument), once; the app task answers
++ * with ble_request_reply() while the window is open (it stays open until then). */
++bool ble_take_request(uint8_t *op, uint16_t *arg);
++void ble_request_reply(uint8_t op, uint8_t status);
 +/* Queue a hit for the phone; stamps time and the current position. */
 +void ble_hit(const ble_hit_t *h);
 +/* "utc,lat,lon,acc_m" for CSV logs, fields empty when unknown. */
@@ -3634,10 +3789,10 @@ index 0000000..f025c0a
 +const char *font_glyph(char c);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..b012036
+index 0000000..5ba482c
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,89 @@
 +#pragma once
 +/* Plugins: specialised screens that run their own capture plan.
 + *
@@ -3680,7 +3835,12 @@ index 0000000..b012036
 +    void (*build)(void);
 +    void (*render_row)(int y, uint16_t *row);
 +    void (*tap)(int id, int x, int y);
++    /* optional: the view to bring back after a power cycle (mode, cell, ...),
++     * at most PLUG_STATE_MAX bytes; state_load runs right after start() */
++    size_t (*state_save)(uint8_t *buf, size_t n);
++    void (*state_load)(const uint8_t *buf, size_t n);
 +} plugin_t;
++#define PLUG_STATE_MAX 24
 +
 +/* ---------- services of the host (cyd_app.c) ---------- */
 +
@@ -3721,7 +3881,7 @@ index 0000000..b012036
 +extern const plugin_t plugin_fpv;
 +extern const plugin_t plugin_radar;
 +/* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
-+bool fpv_ident_request(const char *cell);
++bool fpv_ident_request(const char *cell, bool from_phone);
 diff --git a/main/cyd/cyd_sd.c b/main/cyd/cyd_sd.c
 new file mode 100644
 index 0000000..582209b
@@ -5406,10 +5566,10 @@ index 0000000..198c35b
 +bool fpv_iq_ready(void);
 diff --git a/main/cyd/plug_fpv.c b/main/cyd/plug_fpv.c
 new file mode 100644
-index 0000000..6c705e3
+index 0000000..99c2ada
 --- /dev/null
 +++ b/main/cyd/plug_fpv.c
-@@ -0,0 +1,1164 @@
+@@ -0,0 +1,1202 @@
 +/* FPV VIDEO: find analog 5.8 GHz video transmitters, tell PAL from NTSC and
 + * rebuild their picture.
 + *
@@ -5541,9 +5701,9 @@ index 0000000..6c705e3
 +    uint32_t sweep_ms;
 +    unsigned sweeps;
 +    /* identification in progress */
-+    bool id_on, id_forced;
++    bool id_on, id_forced, id_phone;
 +    int id_r, id_k, id_step, id_level_db, id_nfiles;
-+    volatile bool force_on; /* USB "identcell": identify this cell next */
++    volatile bool force_on, force_phone; /* USB "identcell" or the phone: identify this cell next */
 +    int force_r, force_k;
 +    unsigned id_mhz;
 +    uint16_t id_seq;
@@ -5822,6 +5982,7 @@ index 0000000..6c705e3
 +    chres_t *e = &st->res[r][k];
 +    st->id_on = true;
 +    st->id_forced = forced;
++    st->id_phone = false;
 +    st->id_r = r;
 +    st->id_k = k;
 +    st->id_mhz = mhz;
@@ -5835,13 +5996,14 @@ index 0000000..6c705e3
 +/* USB "identcell A7": identify one cell now, busy or not, to test the
 + * identification and its details panel without a transmitter. The result
 + * labels the cell WIFI or DIGITAL so a tap opens the panel; no hit is sent. */
-+bool fpv_ident_request(const char *cell) {
++bool fpv_ident_request(const char *cell, bool from_phone) {
 +    if (!st || st->mode != M_SCAN || !cell || strlen(cell) != 2) return false;
 +    const char *rp = memchr(row_names, cell[0] & ~0x20, ROWS);
 +    int k = cell[1] - '1';
 +    if (!rp || k < 0 || k >= COLS) return false;
 +    st->force_r = (int)(rp - row_names);
 +    st->force_k = k;
++    st->force_phone = from_phone;
 +    st->force_on = true;
 +    return true;
 +}
@@ -5903,6 +6065,14 @@ index 0000000..6c705e3
 +             st->sim ? ",sim" : "");
 +    ui_log_append("fpv_ident.csv", line);
 +    if (e->cls == CL_DIGITAL && !st->id_forced) maybe_hit(st->id_r, st->id_k, e, 0);
++    if (st->id_forced && st->id_phone) { /* the answer to the phone's request, whatever it found */
++        int db = st->id_level_db;
++        ble_hit_t h = {.source = HIT_SRC_FPV | HIT_REQ | (st->sim ? HIT_SIM : 0), .cls = HIT_DIGITAL,
++                       .mhz = chan_mhz[st->id_r][st->id_k], .band = row_names[st->id_r],
++                       .chan = (uint8_t)(st->id_k + 1), .level_db = (int8_t)(db > 127 ? 127 : db < -128 ? -128 : db),
++                       .detail1 = fpv_ident_detail1(&st->id), .detail2 = fpv_ident_detail2(&st->id)};
++        ble_hit(&h);
++    }
 +}
 +
 +static void ident_process(const uint32_t *w, const plug_capture_t *c) {
@@ -6088,6 +6258,7 @@ index 0000000..6c705e3
 +    if (st->force_on && !st->id_on) {
 +        st->force_on = false;
 +        ident_begin(st->force_r, st->force_k, chan_mhz[st->force_r][st->force_k], 0, true);
++        st->id_phone = st->force_phone;
 +    }
 +    if (st->id_on) {
 +        c->mhz = st->id_mhz;
@@ -6562,6 +6733,31 @@ index 0000000..6c705e3
 +    }
 +}
 +
++/* ---------- power cycle ---------- */
++
++/* version, mode, watched row and column, fine tune, scope | sim << 1 */
++static size_t fpv_state_save(uint8_t *b, size_t n) {
++    if (n < 6) return 0;
++    b[0] = 1;
++    b[1] = (uint8_t)st->mode;
++    b[2] = (uint8_t)st->wr;
++    b[3] = (uint8_t)st->wc;
++    b[4] = (uint8_t)(int8_t)st->fine;
++    b[5] = (uint8_t)(st->scope | st->sim << 1);
++    return 6;
++}
++
++static void fpv_state_load(const uint8_t *b, size_t n) {
++    if (n < 6 || b[0] != 1) return;
++    st->scope = b[5] & 1;
++    st->sim = (b[5] & 2) != 0;
++    if (b[1] == M_WATCH && b[2] < ROWS && b[3] < COLS) {
++        watch_enter(b[2], b[3]);
++        int f = (int8_t)b[4];
++        st->fine = f < -5 ? -5 : f > 5 ? 5 : f;
++    }
++}
++
 +const plugin_t plugin_fpv = {
 +    .name = "FPV VIDEO",
 +    .note = "5.8G ANALOG FIND",
@@ -6573,13 +6769,15 @@ index 0000000..6c705e3
 +    .build = fpv_build,
 +    .render_row = fpv_render_row,
 +    .tap = fpv_tap,
++    .state_save = fpv_state_save,
++    .state_load = fpv_state_load,
 +};
 diff --git a/main/cyd/plug_radar.c b/main/cyd/plug_radar.c
 new file mode 100644
-index 0000000..a2b7710
+index 0000000..8bf9fba
 --- /dev/null
 +++ b/main/cyd/plug_radar.c
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,709 @@
 +/* RADAR: find pulsed radars in 5240-5800 MHz (weather radars, the radars the
 + * Wi-Fi DFS channels must give way to) and show how they transmit.
 + *
@@ -7262,6 +7460,19 @@ index 0000000..a2b7710
 +    }
 +}
 +
++/* ---------- power cycle: the simulator switch (the scan list starts empty) ---------- */
++
++static size_t radar_state_save(uint8_t *b, size_t n) {
++    if (n < 2) return 0;
++    b[0] = 1;
++    b[1] = st->sim;
++    return 2;
++}
++
++static void radar_state_load(const uint8_t *b, size_t n) {
++    if (n >= 2 && b[0] == 1) st->sim = b[1] & 1;
++}
++
 +const plugin_t plugin_radar = {
 +    .name = "RADAR",
 +    .note = "5 GHZ RADAR / DFS",
@@ -7273,6 +7484,8 @@ index 0000000..a2b7710
 +    .build = radar_build,
 +    .render_row = radar_render_row,
 +    .tap = radar_tap,
++    .state_save = radar_state_save,
++    .state_load = radar_state_load,
 +};
 diff --git a/main/cyd/rdr_dsp.c b/main/cyd/rdr_dsp.c
 new file mode 100644

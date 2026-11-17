@@ -28,6 +28,16 @@
 * USB `identcell <cell>` (`cyd_usb.py COM12 identcell A7`): FPV VIDEO
   identifies that cell now, busy or not, so its details panel can be tested
   without a transmitter. Tested: WIFI and DIG panels, CLOSE, WATCH.
+* **Check a channel from the phone:** BLE characteristic REQ (`c5d70006`,
+  phone → board) with op IDENT_CELL, CMD op 3 REQ_REPLY, and HIT source bit 6
+  for the answer (docs/ble-gps-protocol.md; still protocol 1). The Android
+  app's Status tab has a **Check a channel** card; `ble_fake_phone.py
+  --identcell A7` does the same from a PC. Tested from the PC.
+* **The screen survives a power cycle:** the open tool (FPV VIDEO scan or
+  watch with its channel, fine tune and SIM; RADAR's SIM) and the spectrum
+  marker are saved in NVS ("screen", apart from the settings) 3 s after a
+  change and restored at start. A restore that does not last 10 s is skipped
+  at the next start. Tested with resets.
 * The OFDM refine step uses the whole snapshot (was the first half), and the
   reported prefix correlation is the one the test passed; identified cells
   keep their label in the sweep too while the result is fresh.

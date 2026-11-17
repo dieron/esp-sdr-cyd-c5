@@ -1248,6 +1248,105 @@ static bool settings_load(void) {
     return ok;
 }
 
+/* ---------- the screen to bring back after a power cycle ----------
+ * Its own NVS record ("screen"), so "cfg" (and the touch calibration in it)
+ * keeps its layout. Saved SAVE_DELAY_MS after the last change. A restore
+ * that does not survive SCR_SURVIVE_MS (a crash in a plugin at start) is not
+ * tried again: "scr_try" is set before it and cleared once it has lasted. */
+#define SCR_MAGIC 0x53435231u /* "SCR1" */
+#define SCR_SURVIVE_MS 10000
+typedef struct {
+    uint32_t magic;
+    uint8_t plugin;   /* 0 = the spectrum, else index + 1 in plugins[] */
+    uint8_t plug_len; /* bytes of plug[] the plugin wrote */
+    uint8_t pad[2];
+    int64_t marker_khz;
+    uint8_t plug[PLUG_STATE_MAX];
+} screen_t;
+static screen_t scr_saved, scr_pending;
+static int64_t scr_changed_ms;
+static bool scr_try_set;
+
+static void screen_now(screen_t *s) {
+    memset(s, 0, sizeof(*s));
+    s->magic = SCR_MAGIC;
+    for (unsigned i = 0; i < sizeof(plugins) / sizeof(plugins[0]); i++)
+        if (plugins[i] == app->plugin) s->plugin = (uint8_t)(i + 1);
+    s->marker_khz = app->marker_khz;
+    if (app->plugin && app->plugin->state_save) {
+        size_t n = app->plugin->state_save(s->plug, sizeof(s->plug));
+        s->plug_len = (uint8_t)(n > sizeof(s->plug) ? sizeof(s->plug) : n);
+    }
+}
+
+static void screen_write(const screen_t *s, int try_flag) {
+    lcd_wait_idle(); /* no SPI interrupts while the flash cache is off */
+    nvs_handle_t h;
+    if (nvs_open("espsdr", NVS_READWRITE, &h) != ESP_OK) return;
+    if (s) nvs_set_blob(h, "screen", s, sizeof(*s));
+    if (try_flag >= 0) nvs_set_u8(h, "scr_try", (uint8_t)try_flag);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* every frame: save the screen once it has stayed changed for a while */
+static void screen_poll(void) {
+    int64_t t = now_ms();
+    if (scr_try_set && t > SCR_SURVIVE_MS) {
+        scr_try_set = false;
+        screen_write(NULL, 0);
+    }
+    screen_t s;
+    screen_now(&s);
+    if (memcmp(&s, &scr_pending, sizeof(s))) {
+        scr_pending = s;
+        scr_changed_ms = t;
+    }
+    if (memcmp(&scr_pending, &scr_saved, sizeof(s)) && t - scr_changed_ms > SAVE_DELAY_MS) {
+        screen_write(&scr_pending, -1);
+        scr_saved = scr_pending;
+    }
+}
+
+static void plugin_enter(const plugin_t *p);
+
+static void screen_restore(void) {
+    screen_t s;
+    size_t len = sizeof(s);
+    uint8_t tries = 0;
+    bool ok = false;
+    nvs_handle_t h;
+    if (nvs_open("espsdr", NVS_READONLY, &h) == ESP_OK) {
+        ok = nvs_get_blob(h, "screen", &s, &len) == ESP_OK && len == sizeof(s) && s.magic == SCR_MAGIC;
+        nvs_get_u8(h, "scr_try", &tries);
+        nvs_close(h);
+    }
+    if (ok && tries) {
+        ESP_LOGW(TAG, "the last screen restore did not last: starting on the spectrum");
+        ok = false;
+    }
+    if (ok) {
+        bool plug = s.plugin && s.plugin <= sizeof(plugins) / sizeof(plugins[0]);
+        if (plug) {
+            screen_write(NULL, 1);
+            scr_try_set = true;
+        }
+        app->marker_khz = s.marker_khz;
+        if (plug) {
+            const plugin_t *p = plugins[s.plugin - 1];
+            plugin_enter(p);
+            if (app->plugin == p && p->state_load && s.plug_len)
+                p->state_load(s.plug, s.plug_len <= sizeof(s.plug) ? s.plug_len : sizeof(s.plug));
+        }
+        ESP_LOGI(TAG, "screen restored: %s", app->plugin ? app->plugin->name : "spectrum");
+    }
+    /* the NVS record stays as it was until the screen changes: a skipped
+     * restore is tried again at the next start */
+    if (tries && !scr_try_set) screen_write(NULL, 0);
+    screen_now(&scr_saved);
+    scr_pending = scr_saved;
+}
+
 /* ---------- radio control ---------- */
 
 static void apply_gain(void) {
@@ -2254,7 +2353,7 @@ static void usb_command(char *line) {
     } else if (!strcmp(cmd, "ident") && a1) {
         usb_ident((unsigned)atoi(a1), a2 && !strcmp(a2, "save"));
     } else if (!strcmp(cmd, "identcell") && a1) {
-        if (app->plugin != &plugin_fpv || !fpv_ident_request(a1))
+        if (app->plugin != &plugin_fpv || !fpv_ident_request(a1, false))
             printf("CYD-ERR identcell: open FPV VIDEO on its scan screen, cell like A7\n");
         else
             printf("CYD-OK identcell %s\n", a1);
@@ -2483,6 +2582,20 @@ static void link_window(void) {
     sdr_release();
     ble_link_open();
     while (!ble_link_done()) {
+        uint8_t op;
+        uint16_t arg;
+        if (ble_take_request(&op, &arg)) {
+            /* REQ_IDENT_CELL: argument = band letter | channel << 8 */
+            uint8_t st = REQ_UNKNOWN;
+            if (op == REQ_IDENT_CELL) {
+                char cell[3] = {(char)(arg & 0xff), (char)('0' + (arg >> 8)), 0};
+                bool ok_cell = (arg >> 8) >= 1 && (arg >> 8) <= 8 && strchr("ABEFRL", cell[0]) && cell[0];
+                st = !ok_cell ? REQ_BAD : app->plugin == &plugin_fpv && fpv_ident_request(cell, true) ? REQ_OK
+                                                                                                       : REQ_NOT_READY;
+            }
+            ESP_LOGI(TAG, "phone request %u arg 0x%04x: status %u", op, arg, st);
+            ble_request_reply(op, st);
+        }
         usb_poll();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -2527,6 +2640,7 @@ void cyd_app_run(void) {
     while (now_ms() - splash_ms < 2500) vTaskDelay(pdMS_TO_TICKS(20));
     if (!c->cal_ok) touch_calibrate();
     app->msg_until_ms = 0;
+    screen_restore();
     redraw_all = true;
 
     int64_t last = esp_timer_get_time();
@@ -2591,6 +2705,7 @@ void cyd_app_run(void) {
         }
         draw_frame();
         if (app->cfg_dirty && now_ms() - app->cfg_changed_ms > SAVE_DELAY_MS) settings_save_now();
+        screen_poll();
         int64_t t = esp_timer_get_time();
         float inst = 1e6f / (float)(t - last);
         app->fps = app->fps ? app->fps + 0.1f * (inst - app->fps) : inst;

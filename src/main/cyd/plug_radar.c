@@ -680,6 +680,19 @@ static void radar_tap(int id, int x, int y) {
     }
 }
 
+/* ---------- power cycle: the simulator switch (the scan list starts empty) ---------- */
+
+static size_t radar_state_save(uint8_t *b, size_t n) {
+    if (n < 2) return 0;
+    b[0] = 1;
+    b[1] = st->sim;
+    return 2;
+}
+
+static void radar_state_load(const uint8_t *b, size_t n) {
+    if (n >= 2 && b[0] == 1) st->sim = b[1] & 1;
+}
+
 const plugin_t plugin_radar = {
     .name = "RADAR",
     .note = "5 GHZ RADAR / DFS",
@@ -691,4 +704,6 @@ const plugin_t plugin_radar = {
     .build = radar_build,
     .render_row = radar_render_row,
     .tap = radar_tap,
+    .state_save = radar_state_save,
+    .state_load = radar_state_load,
 };

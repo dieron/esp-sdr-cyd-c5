@@ -58,7 +58,12 @@ Toolbar:
 The **BOOT** key: tap to pause, hold 1 s for a screenshot, hold 4 s for touch
 calibration.
 
-Settings and the touch calibration survive power cycles (NVS).
+Settings and the touch calibration survive power cycles (NVS). So does the
+screen: after a power cycle the board comes back where it was, on the
+spectrum (with its marker) or in FPV VIDEO (scan, or watching the same
+channel with the same fine tune and SIM switch) or RADAR (SIM switch). It is
+saved 3 s after a change. If a restored tool crashes at start, the next start
+skips the restore once and shows the spectrum.
 
 ## Tools (plugins)
 
@@ -177,6 +182,9 @@ log, shows them on a map (OpenStreetMap) and exports CSV, GPX and KML.
   one written about a second after the hit.
 * Hits made with SIM on are flagged as simulated and the app shows them
   apart.
+* **Check a channel** in the app asks FPV VIDEO (on its scan screen) to
+  identify one channel now, as USB `identcell` does; the answer shows in
+  the app a few seconds later.
 * Hits also go to the evidence log in flash (`fpv_hits.csv`; RADAR events
   gain UTC time and position columns), with or without a phone.
 

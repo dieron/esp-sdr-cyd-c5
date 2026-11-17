@@ -6,6 +6,7 @@ requests and prints every HIT. Needs `pip install bleak`.
     python tools/ble_fake_phone.py                 # first ESP-SDR-* board found
     python tools/ble_fake_phone.py --seconds 120 --lat 51.4769 --lon -0.0005
     python tools/ble_fake_phone.py --no-fix        # connect without sending positions
+    python tools/ble_fake_phone.py --identcell A7  # ask FPV VIDEO to identify cell A7 (REQ)
 """
 import argparse
 import asyncio
@@ -17,7 +18,8 @@ import time
 from bleak import BleakClient, BleakScanner
 
 BASE = "c5d7{:04x}-5d2b-4f3a-9e61-0b1e5f7a3c42"
-SVC, FIX, CMD, HIT, INFO = (BASE.format(i) for i in range(1, 6))
+SVC, FIX, CMD, HIT, INFO, REQ = (BASE.format(i) for i in range(1, 7))
+REQ_STATUS = {0: "accepted", 1: "not ready (open FPV VIDEO on its scan screen)", 2: "bad cell", 3: "unknown op"}
 CLASSES = {1: "PAL", 2: "NTSC", 3: "FM", 4: "DIGITAL", 5: "BURSTS", 6: "RADAR"}
 NONE32 = 0x7FFFFFFF
 
@@ -33,7 +35,8 @@ def decode_hit(b):
         return None
     (ver, src, seq, boot, mhz, band, ch, cls, lvl, utc, lat, lon, acc, age, d1, d2) = struct.unpack(
         "<BBHHHBBBbIiiHHHH", b[:32])
-    return dict(source={1: "FPV", 2: "RADAR"}.get(src & 0x7F, src), sim=bool(src & 0x80), seq=seq, boot=boot,
+    return dict(source={1: "FPV", 2: "RADAR"}.get(src & 0x3F, src), sim=bool(src & 0x80), requested=bool(src & 0x40),
+                seq=seq, boot=boot,
                 mhz=mhz, cell=(chr(band) + str(ch)) if band else "", cls=CLASSES.get(cls, cls), db=lvl,
                 utc=utc, lat=None if lat == NONE32 else lat / 1e7, lon=None if lon == NONE32 else lon / 1e7,
                 acc_m=None if acc == 0xFFFF else acc / 10, fix_age_s=None if age == 0xFFFF else age,
@@ -48,6 +51,7 @@ async def main():
     ap.add_argument("--seconds", type=float, default=60)
     ap.add_argument("--no-fix", action="store_true")
     ap.add_argument("--connect-timeout", type=float, default=30)
+    ap.add_argument("--identcell", help="write a REQ: FPV VIDEO identifies this cell (e.g. A7)")
     a = ap.parse_args()
 
     def match(d, ad):
@@ -58,11 +62,19 @@ async def main():
     seen = set()
     t0 = time.time()
     stats = dict(fix=0, hits=0, cmds=0, connects=0)
+    req = None
+    if a.identcell:
+        cell = a.identcell.upper()
+        if len(cell) != 2 or cell[0] not in "ABEFRL" or not "1" <= cell[1] <= "8":
+            sys.exit("--identcell: a cell such as A7")
+        req = struct.pack("<BBH", 1, 1, ord(cell[0]) | int(cell[1]) << 8)
 
     def on_cmd(_, data):
         stats["cmds"] += 1
         op, seq, arg = struct.unpack("<BBH", bytes(data[:4]))
         print(f"CMD op {op} seq {seq} arg {arg}")
+        if op == 3:
+            print(f"REQ op {arg >> 8}: {REQ_STATUS.get(arg & 0xFF, arg & 0xFF)}")
         if op == 1:
             want_fix.set()
         elif op == 2:
@@ -95,13 +107,17 @@ async def main():
             # by address with a long timeout: the OS connects as soon as the
             # next link window opens
             async with BleakClient(dev.address, timeout=a.connect_timeout,
-                                   winrt=dict(use_cached_services=True)) as c:
+                                   winrt=dict(use_cached_services=not a.identcell)) as c:
                 stats["connects"] += 1
                 print(f"{time.time() - t0:6.1f}s connected, mtu {c.mtu_size}")
                 info = await c.read_gatt_char(INFO)
                 print("INFO", info.decode(errors="replace"))
                 await c.start_notify(CMD, on_cmd)
                 await c.start_notify(HIT, on_hit)
+                if req:  # before the FIX: the board keeps the window open until it has answered
+                    await c.write_gatt_char(REQ, req, response=True)
+                    print(f"{time.time() - t0:6.1f}s REQ identcell {a.identcell} written")
+                    req = None
                 last = 0.0
                 want_fix.set()  # a FIX on every connection
                 while c.is_connected and time.time() - t0 < a.seconds:

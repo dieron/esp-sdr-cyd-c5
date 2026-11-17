@@ -22,6 +22,30 @@ enum class LinkState(val label: String) {
 
 data class FixSent(val fix: FixData, val sentAtMs: Long)
 
+/** Where a "check a cell" request (REQ_IDENT_CELL) stands. */
+enum class CheckState(val label: String) {
+    WAITING("Waiting for the board's next link window"),
+    SENT("Sent; waiting for the board's answer"),
+    RUNNING("The board is checking; the result comes in a following window"),
+    DONE("Done"),
+    REFUSED("Refused"),
+    FAILED("Failed"),
+}
+
+data class CellCheck(
+    val band: Char,
+    val channel: Int,
+    val mhz: Int,
+    val state: CheckState,
+    /** Wall-clock ms of the last state change. */
+    val sinceMs: Long,
+    /** Why it was refused or failed, or the result text when done. */
+    val text: String? = null,
+    val levelDb: Int? = null,
+) {
+    val cell: String get() = "$band$channel"
+}
+
 data class Counters(
     val connections: Int = 0,
     val disconnects: Int = 0,
@@ -44,6 +68,8 @@ object AppState {
     val lastContactMs = MutableStateFlow<Long?>(null)
     val phoneLocation = MutableStateFlow<Location?>(null)
     val counters = MutableStateFlow(Counters())
+    /** The latest "check a cell" request, null = none this run. */
+    val cellCheck = MutableStateFlow<CellCheck?>(null)
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 

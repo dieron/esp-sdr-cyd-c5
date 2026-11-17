@@ -17,6 +17,8 @@ object Proto {
     val CMD: UUID = UUID.fromString("c5d70003-5d2b-4f3a-9e61-0b1e5f7a3c42")
     val HIT: UUID = UUID.fromString("c5d70004-5d2b-4f3a-9e61-0b1e5f7a3c42")
     val INFO: UUID = UUID.fromString("c5d70005-5d2b-4f3a-9e61-0b1e5f7a3c42")
+    /** Requests from the phone (firmware 0.5.0+; absent on older boards). */
+    val REQ: UUID = UUID.fromString("c5d70006-5d2b-4f3a-9e61-0b1e5f7a3c42")
 
     /** Standard Client Characteristic Configuration descriptor. */
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -27,6 +29,7 @@ object Proto {
     const val FIX_SIZE = 20
     const val CMD_SIZE = 4
     const val HIT_SIZE = 32
+    const val REQ_SIZE = 4
 
     /** Default FIX period while connected, until the board sends STREAM. */
     const val DEFAULT_FIX_PERIOD_S = 5
@@ -46,6 +49,15 @@ object Proto {
     // CMD ops
     const val OP_FIX_NOW = 1
     const val OP_STREAM = 2
+    /** The board's answer to a REQ: argument = REQ op << 8 | status. */
+    const val OP_REQ_REPLY = 3
+
+    // REQ ops and reply status
+    const val REQ_IDENT_CELL = 1
+    const val REQ_OK = 0
+    const val REQ_NOT_READY = 1
+    const val REQ_BAD = 2
+    const val REQ_UNKNOWN = 3
 
     // HIT sources
     const val SOURCE_FPV = 1
@@ -53,6 +65,48 @@ object Proto {
 
     /** HIT source bit 7: the board's simulator was on (test data, not a real signal). */
     const val SOURCE_SIM_BIT = 0x80
+
+    /** HIT source bit 6: the answer to a REQ from the phone (a check on demand, not a find). */
+    const val SOURCE_REQ_BIT = 0x40
+}
+
+/** FPV VIDEO band table of the board (plug_fpv.c): rows A B E F R L, channels 1-8. */
+object FpvBands {
+    const val ROWS = "ABEFRL"
+    private val MHZ = arrayOf(
+        intArrayOf(5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725),
+        intArrayOf(5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866),
+        intArrayOf(5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945),
+        intArrayOf(5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880),
+        intArrayOf(5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917),
+        intArrayOf(5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621),
+    )
+
+    /** MHz of a cell such as 'A', 7; null when it is not in the table. */
+    fun mhz(band: Char, channel: Int): Int? {
+        val r = ROWS.indexOf(band)
+        return if (r < 0 || channel !in 1..8) null else MHZ[r][channel - 1]
+    }
+}
+
+data class Req(val op: Int, val arg: Int)
+
+object ReqCodec {
+    fun encode(r: Req): ByteArray = LeWriter(Proto.REQ_SIZE).apply { u8(Proto.VERSION); u8(r.op); u16(r.arg) }.bytes
+
+    /** REQ_IDENT_CELL: FPV VIDEO identifies cell [band][channel] now. */
+    fun identCell(band: Char, channel: Int): Req {
+        require(FpvBands.mhz(band, channel) != null) { "no cell $band$channel" }
+        return Req(Proto.REQ_IDENT_CELL, band.code or (channel shl 8))
+    }
+
+    fun statusText(status: Int): String = when (status) {
+        Proto.REQ_OK -> "accepted"
+        Proto.REQ_NOT_READY -> "the board is not on the FPV VIDEO scan screen"
+        Proto.REQ_BAD -> "the board does not know that cell"
+        Proto.REQ_UNKNOWN -> "the board does not know this request"
+        else -> "status $status"
+    }
 }
 
 /** What the phone knows when it writes a FIX. */
@@ -138,10 +192,12 @@ object CmdCodec {
 
 data class Hit(
     val version: Int,
-    /** 1 = FPV VIDEO, 2 = RADAR (bit 7 removed). */
+    /** 1 = FPV VIDEO, 2 = RADAR (bits 6 and 7 removed). */
     val source: Int,
     /** The board's simulator was on: test data, not a real signal. */
     val sim: Boolean,
+    /** The answer to the phone's REQ (a check on demand), not a find. */
+    val requested: Boolean = false,
     val seq: Int,
     val boot: Int,
     val freqMhz: Int,
@@ -184,8 +240,9 @@ object HitCodec {
         val src = r.u8(1)
         return Hit(
             version = version,
-            source = src and Proto.SOURCE_SIM_BIT.inv() and 0xFF,
+            source = src and (Proto.SOURCE_SIM_BIT or Proto.SOURCE_REQ_BIT).inv() and 0xFF,
             sim = src and Proto.SOURCE_SIM_BIT != 0,
+            requested = src and Proto.SOURCE_REQ_BIT != 0,
             seq = r.u16(2),
             boot = r.u16(4),
             freqMhz = r.u16(6),
@@ -258,6 +315,7 @@ object HitClass {
             3 -> parts += "Wi-Fi network"
             4 -> parts += "Wi-Fi frames"
             5 -> parts += "OpenIPC video link"
+            6 -> parts += "no Wi-Fi channel here"
         }
         parts += if (d2 == 0) "no OFDM found" else "OFDM symbol %.1f µs".format(d2 / 10.0)
         if (d1 and 0xFF != 0) parts += "${d1 and 0xFF} MHz wide"

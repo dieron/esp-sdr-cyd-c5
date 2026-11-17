@@ -38,7 +38,8 @@ import dev.espsdr.companion.protocol.Proto
  *    re-kicks the direct connect if the board is advertising but the pending
  *    connect has not fired;
  *  - after connecting, everything happens at once: requestMtu(64), then high
- *    connection priority, discoverServices, subscribe CMD and HIT, write FIX, then
+ *    connection priority, discoverServices, subscribe CMD and HIT, write a waiting
+ *    REQ (before the FIX: the board keeps the window open until it answers), write FIX, then
  *    (once per session) read INFO. FIX again every N s (5 s until STREAM) and
  *    on FIX_NOW while the window lasts;
  *  - board disconnects are normal: one summary line per window in the log.
@@ -61,6 +62,12 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
         fun onFixPeriod(seconds: Int?)
         fun onConnected()
         fun onDisconnected()
+        /** A REQ waiting for the next window (encoded), or null. */
+        fun pendingRequest(): ByteArray?
+        /** The REQ write finished; status -1 = the board has no REQ characteristic (old firmware). */
+        fun onRequestWritten(ok: Boolean, status: Int)
+        /** CMD REQ_REPLY: the board's answer to a REQ. */
+        fun onRequestReply(op: Int, status: Int)
     }
 
     private sealed class Op(val name: String) {
@@ -68,6 +75,7 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
         object Discover : Op("discoverServices")
         class Subscribe(val uuid: java.util.UUID, val label: String, val retried: Boolean = false) : Op("subscribe $label")
         object WriteFix : Op("write FIX")
+        object WriteReq : Op("write REQ")
         object ReadInfo : Op("read INFO")
     }
 
@@ -158,6 +166,9 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
 
     /** Ask for a FIX write now (e.g. the phone got its first position). */
     fun sendFixNow() = main.post { enqueueFix() }
+
+    /** A REQ is waiting: write it now if a window is open, else in the next one. */
+    fun requestNow() = main.post { if (state == LinkState.READY) enqueueReq() }
 
     // ------------------------------------------------------------ connecting
 
@@ -348,6 +359,16 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
         pump()
     }
 
+    private fun enqueueReq() {
+        if (!connected || gatt == null || listener.pendingRequest() == null) return
+        if (current === Op.WriteReq || ops.any { it === Op.WriteReq }) return
+        if (service()?.getCharacteristic(Proto.REQ) == null) {
+            listener.onRequestWritten(false, -1)
+            return
+        }
+        enqueue(Op.WriteReq)
+    }
+
     private fun enqueueFix() {
         if (!connected || gatt == null) return
         if (current === Op.WriteFix || ops.any { it === Op.WriteFix }) return
@@ -412,6 +433,7 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
                 Op.Discover -> g.discoverServices()
                 is Op.Subscribe -> subscribe(g, op.uuid)
                 Op.WriteFix -> writeFix(g)
+                Op.WriteReq -> writeReq(g)
                 Op.ReadInfo -> {
                     val ch = service()?.getCharacteristic(Proto.INFO) ?: return false
                     g.readCharacteristic(ch)
@@ -457,6 +479,22 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
         }
     }
 
+    private fun writeReq(g: BluetoothGatt): Boolean {
+        val ch = service()?.getCharacteristic(Proto.REQ) ?: return false
+        val bytes = listener.pendingRequest() ?: return false
+        val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        return if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(ch, bytes, type) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            ch.writeType = type
+            @Suppress("DEPRECATION")
+            ch.value = bytes
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(ch)
+        }
+    }
+
     // ------------------------------------------------------------- FIX timer
 
     private val fixTick = object : Runnable {
@@ -487,6 +525,7 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
                 )
                 restartFixTimer()
             }
+            Proto.OP_REQ_REPLY -> listener.onRequestReply(cmd.arg shr 8, cmd.arg and 0xFF)
             else -> listener.onLog("cmd", "unknown op ${cmd.op} ignored (seq ${cmd.seq})")
         }
     }
@@ -537,6 +576,7 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
                 }
                 enqueue(Op.Subscribe(Proto.CMD, "CMD"))
                 enqueue(Op.Subscribe(Proto.HIT, "HIT"))
+                enqueueReq()
                 enqueue(Op.WriteFix)
                 if (!infoRead) enqueue(Op.ReadInfo)
             }
@@ -568,6 +608,11 @@ class BoardLink(private val ctx: Context, private val listener: Listener) {
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
             main.post {
                 if (g !== gatt) return@post
+                if (ch.uuid == Proto.REQ) {
+                    listener.onRequestWritten(status == BluetoothGatt.GATT_SUCCESS, status)
+                    complete(Op.WriteReq)
+                    return@post
+                }
                 if (ch.uuid == Proto.FIX) {
                     val bytes = pendingFixBytes
                     pendingFixBytes = null
