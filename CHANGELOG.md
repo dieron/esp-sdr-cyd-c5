@@ -32,7 +32,8 @@
   phone → board) with op IDENT_CELL, CMD op 3 REQ_REPLY, and HIT source bit 6
   for the answer (docs/ble-gps-protocol.md; still protocol 1). The Android
   app's Status tab has a **Check a channel** card; `ble_fake_phone.py
-  --identcell A7` does the same from a PC. Tested from the PC.
+  --identcell A7` does the same from a PC. Tested from the PC and from the
+  app on a phone (result in about 20 s; refused while the board was in watch).
 * **The screen survives a power cycle:** the open tool (FPV VIDEO scan or
   watch with its channel, fine tune and SIM; RADAR's SIM) and the spectrum
   marker are saved in NVS ("screen", apart from the settings) 3 s after a
