@@ -11,7 +11,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 
 #include "sdr_rx.h"
 
@@ -78,6 +78,14 @@ bool ui_log_append(const char *file, const char *line);
 /* Welch power spectrum of a snapshot (Hann, 1024-point FFTs, DC notched),
  * natural FFT order; returns the number of FFTs summed. */
 unsigned cyd_spectrum_power(const uint32_t *s, unsigned n, const uint64_t **power);
+/* Short-time spectra: each whole 1024-sample segment of a snapshot (Hann,
+ * DC notched) on its own, its power summed in groups of gbins bins, lowest
+ * frequency first: out[seg * (1024 / gbins) + group], dBFS in quarter dB.
+ * Returns the number of segments. */
+unsigned cyd_segment_groups(const uint32_t *s, unsigned n, unsigned gbins, int16_t *out);
+/* With AGC selected, fix the gain at code while the plugin runs (measurements
+ * that compare levels between captures); the host's setting comes back on exit. */
+void ui_gain_fixed(unsigned code);
 /* 40*log10(p) (quarter dB), integer only */
 int cyd_db4(uint64_t p);
 /* full scale tone after the 1/N FFT, in quarter dB */
@@ -85,5 +93,8 @@ int cyd_db4(uint64_t p);
 
 extern const plugin_t plugin_fpv;
 extern const plugin_t plugin_radar;
+extern const plugin_t plugin_wifi;
+/* USB "wifichan": the WI-FI CHANNELS statistics as CYD-WCH lines */
+void wifi_chan_usb_dump(void);
 /* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
 bool fpv_ident_request(const char *cell, bool from_phone);

@@ -236,12 +236,16 @@ void fpv_band_width(const uint32_t *w, unsigned n, fpv_ident_t *out) {
 
 /* ---------- Wi-Fi listen ---------- */
 
+#define SNIFF_BSS 16
+
 typedef struct {
     volatile bool on;
     uint8_t chan, best_chan;
     uint16_t frames, strong, beacons, strong_beacons, wfb;
     int8_t rssi, beacon_rssi;
     char ssid[33];
+    uint8_t nbss; /* distinct beacon senders */
+    uint8_t bss[SNIFF_BSS][6];
 } sniff_t;
 
 static sniff_t *sn; /* PSRAM: there is no static RAM to spare */
@@ -264,6 +268,9 @@ static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     if (type == WIFI_PKT_MGMT && ftype == 0 && sub == 8) { /* beacon */
         s->beacons++;
         if (rssi >= FPV_WIFI_STRONG_DBM) s->strong_beacons++;
+        bool known = false; /* BSSID: address 3 */
+        for (unsigned i = 0; i < s->nbss && !known; i++) known = !memcmp(s->bss[i], f + 16, 6);
+        if (!known && s->nbss < SNIFF_BSS) memcpy(s->bss[s->nbss++], f + 16, 6);
         /* 24 header + 8 timestamp + 2 interval + 2 capabilities, then the SSID element; the
          * strongest named one (mesh routers also beacon a hidden backhaul network, often
          * louder: empty or all-zero SSID) */
@@ -277,6 +284,67 @@ static void sniff_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
         /* wfb-ng (OpenIPC) sends data frames from the fixed address 57:42:... ("WB") */
         s->wfb++;
     }
+}
+
+/* The promiscuous receiver set up for a listen, and put back as it was. */
+typedef struct {
+    wifi_band_mode_t band;
+    wifi_promiscuous_filter_t keep;
+} listen_t;
+
+static bool listen_begin(listen_t *ls) {
+    if (!sn) sn = heap_caps_calloc(1, sizeof(sniff_t), MALLOC_CAP_SPIRAM);
+    if (!sn) return false;
+    memset(sn, 0, sizeof(*sn));
+    sn->rssi = sn->beacon_rssi = -128;
+    ls->band = WIFI_BAND_MODE_2G_ONLY;
+    esp_wifi_get_band_mode(&ls->band);
+    if (ls->band != WIFI_BAND_MODE_AUTO) esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    wifi_promiscuous_filter_t filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA};
+    memset(&ls->keep, 0, sizeof(ls->keep));
+    esp_wifi_get_promiscuous_filter(&ls->keep);
+    esp_wifi_set_promiscuous_filter(&filt);
+    esp_wifi_set_promiscuous_rx_cb(sniff_cb);
+    esp_wifi_set_promiscuous(true);
+    return true;
+}
+
+static bool listen_on(uint8_t ch, unsigned dwell_ms) {
+    esp_err_t err = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi: channel %u: %s", ch, esp_err_to_name(err));
+        return false;
+    }
+    sn->chan = ch;
+    sn->on = true;
+    vTaskDelay(pdMS_TO_TICKS(dwell_ms));
+    sn->on = false;
+    return true;
+}
+
+static void listen_end(const listen_t *ls) {
+    vTaskDelay(pdMS_TO_TICKS(2)); /* let a callback in flight finish */
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(NULL);
+    esp_wifi_set_promiscuous_filter(&ls->keep);
+    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); /* where the receiver left it */
+    if (ls->band != WIFI_BAND_MODE_AUTO) esp_wifi_set_band_mode(ls->band);
+}
+
+void wifi_listen_one(uint8_t ch, unsigned dwell_ms, wifi_heard_t *out) {
+    memset(out, 0, sizeof(*out));
+    listen_t ls;
+    if (!listen_begin(&ls)) return;
+    out->ok = listen_on(ch, dwell_ms);
+    listen_end(&ls);
+    out->frames = sn->frames;
+    out->beacons = sn->beacons;
+    out->nets = sn->nbss;
+    out->rssi = sn->frames ? sn->rssi : 0;
+    out->beacon_rssi = sn->beacons ? sn->beacon_rssi : 0;
+    memcpy(out->ssid, sn->ssid, sizeof(out->ssid));
+    ESP_LOGI(TAG, "wifi: ch %u%s: %u frames, %u beacons from %u senders, best %d dBm", ch, out->ok ? "" : " (refused)",
+             out->frames, out->beacons, out->nets, out->rssi);
 }
 
 void fpv_wifi_listen(unsigned mhz, unsigned dwell_ms, fpv_ident_t *out) {
@@ -304,35 +372,10 @@ void fpv_wifi_listen(unsigned mhz, unsigned dwell_ms, fpv_ident_t *out) {
         ch[1] = t;
     }
     if (!nch) return;
-    if (!sn) sn = heap_caps_calloc(1, sizeof(sniff_t), MALLOC_CAP_SPIRAM);
-    if (!sn) return;
-    memset(sn, 0, sizeof(*sn));
-    sn->rssi = sn->beacon_rssi = -128;
-    wifi_band_mode_t band = WIFI_BAND_MODE_2G_ONLY;
-    esp_wifi_get_band_mode(&band);
-    if (band != WIFI_BAND_MODE_AUTO) esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
-    wifi_promiscuous_filter_t keep = {0}, filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA};
-    esp_wifi_get_promiscuous_filter(&keep);
-    esp_wifi_set_promiscuous_filter(&filt);
-    esp_wifi_set_promiscuous_rx_cb(sniff_cb);
-    esp_wifi_set_promiscuous(true);
-    for (int i = 0; i < nch; i++) {
-        esp_err_t err = esp_wifi_set_channel(ch[i], WIFI_SECOND_CHAN_NONE);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "wifi: channel %u: %s", ch[i], esp_err_to_name(err));
-            continue;
-        }
-        sn->chan = ch[i];
-        sn->on = true;
-        vTaskDelay(pdMS_TO_TICKS(dwell_ms));
-        sn->on = false;
-    }
-    vTaskDelay(pdMS_TO_TICKS(2)); /* let a callback in flight finish */
-    esp_wifi_set_promiscuous(false);
-    esp_wifi_set_promiscuous_rx_cb(NULL);
-    esp_wifi_set_promiscuous_filter(&keep);
-    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); /* where the receiver left it */
-    if (band != WIFI_BAND_MODE_AUTO) esp_wifi_set_band_mode(band);
+    listen_t ls;
+    if (!listen_begin(&ls)) return;
+    for (int i = 0; i < nch; i++) listen_on(ch[i], dwell_ms);
+    listen_end(&ls);
     out->frames = sn->frames;
     out->beacons = sn->beacons;
     out->wfb = sn->wfb;

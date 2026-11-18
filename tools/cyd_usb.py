@@ -13,6 +13,8 @@
     python cyd_usb.py COM12 ident <mhz> [save]     identify a signal as FPV VIDEO does
     python cyd_usb.py COM12 identcell <cell>       FPV VIDEO scan: identify that cell (A7) now, busy
         or not; tap it afterwards for the details panel
+    python cyd_usb.py COM12 wifichan               WI-FI CHANNELS: airtime statistics of each
+        channel measured so far (busy share and its kinds per mille, mains score, last listen)
     python cyd_usb.py COM12 iq <mhz> [20|80] [count] [outdir]
         raw captures (20 or 80 MS/s) saved as SigMF in outdir (default "iq"),
         for tools/fpv_iq_report.py: snapshots without an SD card
@@ -242,7 +244,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port")
     ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "ident", "identcell", "iq",
-                                           "monitor"])
+                                           "wifichan", "monitor"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--shots", help="monitor: directory for screenshots")
     ap.add_argument("--commands", help="monitor: file whose new lines are sent as commands")
@@ -331,6 +333,19 @@ def main():
             if "fpv: ident " in t:
                 print(t)
                 return 0
+        return 1
+    if a.command == "wifichan":
+        b.send("wifichan")
+        for t in b.lines(5):
+            for tag in ("CYD-ERR", "CYD-WCH"):
+                if tag in t:  # a board log line can be cut by it
+                    t = t[t.index(tag):]
+                    print(t)
+                    if t.startswith("CYD-ERR"):
+                        return 1
+                    if t == "CYD-WCH END":
+                        return 0
+                    break
         return 1
     if a.command == "logclear":
         b.send("logclear")

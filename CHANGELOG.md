@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0 (2026-11-16)
+
+* **WI-FI CHAN**, a new tool (LIST → TOOLS, docs/wifi-channels.md): the
+  airtime of every 2.4 GHz (1–13) and 5 GHz (36–177) channel from 80 MS/s
+  snapshots cut into 12.8 µs segments, sorted into Wi-Fi, narrow (Bluetooth,
+  Zigbee), other and steady signals; a MAINS flag for channels busy in step
+  with the 50/60 Hz cycle (microwave ovens); the best channel (1/6/11, and
+  20 and 80 MHz on 5 GHz); an activity strip; a Wi-Fi listen per channel
+  (networks and frames heard); details per channel; the busy share of each
+  channel every minute in the evidence log (`wifi_channels.csv`).
+* USB `wifichan` (`cyd_usb.py COM12 wifichan`): the statistics per channel.
+* `cyd_segment_groups()` for plugins: short-time spectra of a snapshot.
+  `ui_gain_fixed()`: a plugin can hold a fixed gain while AGC is selected.
+* The Wi-Fi listen of FPV VIDEO also counts distinct networks.
+
 ## 0.5.0 (2026-11-15)
 
 * **FPV VIDEO identifies DIGITAL? cells** (`fpv_ident.c`, docs/fpv-video.md):

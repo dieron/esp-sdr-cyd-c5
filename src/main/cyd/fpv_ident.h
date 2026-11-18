@@ -56,6 +56,18 @@ void fpv_band_width(const uint32_t *w, unsigned n, fpv_ident_t *out);
  * The caller must have handed the radio back first (sdr_release()). */
 void fpv_wifi_listen(unsigned mhz, unsigned dwell_ms, fpv_ident_t *out);
 
+/* Listen on one Wi-Fi channel (2.4 or 5 GHz number) for dwell_ms, after
+ * sdr_release(), as fpv_wifi_listen does (WI-FI CHANNELS tool). */
+typedef struct {
+    bool ok;               /* the channel could be set */
+    uint16_t frames, beacons;
+    uint8_t nets;          /* distinct beacon senders (BSSIDs), up to 16 */
+    int8_t rssi;           /* strongest frame, dBm (0 = none) */
+    int8_t beacon_rssi;    /* strongest named beacon */
+    char ssid[33];         /* its network name */
+} wifi_heard_t;
+void wifi_listen_one(uint8_t ch, unsigned dwell_ms, wifi_heard_t *out);
+
 /* Short verdict for the screen and logs, e.g. "NOT WI-FI, OFDM 66.7US, 18MHZ" */
 void fpv_ident_text(const fpv_ident_t *id, char *buf, size_t n);
 /* Hit detail fields (docs/ble-gps-protocol.md, class 4) */

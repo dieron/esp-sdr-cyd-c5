@@ -75,7 +75,8 @@ calibration.
 Settings and the touch calibration survive power cycles (NVS). So does the
 screen: after a power cycle the board comes back where it was, on the
 spectrum (with its marker) or in FPV VIDEO (scan, or watching the same
-channel with the same fine tune and SIM switch) or RADAR (SIM switch), and
+channel with the same fine tune and SIM switch), RADAR (SIM switch) or
+WI-FI CHAN (its band), and
 the LIST keeps its tab, scroll and last choice. It is
 saved 3 s after a change. If a restored tool crashes at start, the next start
 skips the restore once and shows the spectrum.
@@ -175,6 +176,36 @@ two simulated radars to the real captures: a TDWR-like 1.1 µs pulse on
 
 How it works and how it was tested: [docs/radar.md](docs/radar.md).
 
+### WI-FI CHAN: how busy each Wi-Fi channel really is
+
+A Wi-Fi analyzer app lists networks; this measures the air. It takes many
+short snapshots of every channel and shows the share of time each one is in
+use (**airtime**), by anything, sorted by the shape of what was there:
+
+* **WI-FI** (blue): wide OFDM bursts, and 802.11b beacons on 2.4 GHz.
+* **NARROW** (green): up to 3.75 MHz: Bluetooth, Zigbee/Thread, remotes.
+* **OTHER** (grey): in between.
+* **STEADY** (orange): on all the time: a carrier, an analog video sender.
+* **MAINS** (red outline): busy in step with the 50/60 Hz mains: a microwave
+  oven.
+
+The header names the best channel: the quietest of 1, 6 and 11 on 2.4 GHz;
+on 5 GHz the quietest channel and 80 MHz block (DFS channels only when
+clearly quieter). The white tick on a bar is the recent share; the strip
+under the bars shows where in the band the activity is (Bluetooth
+advertising channels show as narrow hot spots). Between snapshots the chip's
+Wi-Fi receiver listens on one channel at a time and counts the networks and
+frames there. **2.4 GHZ / 5 GHZ** pick the band, **CLEAR** starts over; tap a
+bar for the channel's details (kinds, strongest burst, where the narrow
+bursts are, networks heard, **LISTEN NOW**). Every minute each channel's busy
+share goes to the evidence log (`wifi_channels.csv`), so it can run all night.
+
+| 2.4 GHz | 5 GHz |
+| --- | --- |
+| ![Wi-Fi channels 2.4 GHz](docs/images/wifi-24.png) | ![Wi-Fi channels 5 GHz](docs/images/wifi-5.png) |
+
+How it works and how it was tested: [docs/wifi-channels.md](docs/wifi-channels.md).
+
 ## Phone link: positions for what the board finds
 
 The board has no GPS. The **ESP-SDR Companion** Android app
@@ -226,6 +257,7 @@ python tools/cyd_usb.py COM12 tap 160 120           tap the screen
 python tools/cyd_usb.py COM12 ident 5745            identify a signal (as FPV VIDEO)
 python tools/cyd_usb.py COM12 identcell A7          FPV VIDEO: identify cell A7 now
 python tools/cyd_usb.py COM12 iq 5745 20 4 iq       4 raw captures as SigMF (no card)
+python tools/cyd_usb.py COM12 wifichan              WI-FI CHAN statistics per channel
 python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT screenshots
 ```
 
@@ -383,6 +415,11 @@ copy of the new files for browsing. How the pieces fit together is in
   WIFI. Snapshots save to a FAT32 SD card and the PC report reads them.
   The details panel works (cells identified with USB `identcell`). Not yet
   seen: a real digital FPV transmitter (docs/fpv-video.md).
+* **WI-FI CHAN** (0.6.0, 2026-11-16): at home 2.4 GHz channels read 7–19 %
+  busy, mostly Wi-Fi, with Bluetooth advertising showing as narrow bursts on
+  2402/2426/2480 MHz; on 5 GHz the router's channels 36 and 44 stand out and
+  the rest stay under 1 %. Not yet seen: a microwave oven (MAINS) or a
+  STEADY signal (docs/wifi-channels.md).
 * An exFAT card doesn't mount; the evidence log in flash and USB screenshots
   work without a card.
 * The band sweep and the 80 MHz display clock still need a check on

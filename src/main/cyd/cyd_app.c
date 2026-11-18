@@ -153,7 +153,7 @@ static const char *group_names[] = {"2.4 GHZ", "5 GHZ", "CELL+MORE", "TOOLS"};
 #define GROUPS 4
 #define GROUP_TOOLS 3
 
-static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar};
+static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi};
 #define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 
 static const unsigned range_choices[] = {40, 65, 90};
@@ -876,6 +876,38 @@ unsigned cyd_spectrum_power(const uint32_t *s, unsigned n, const uint64_t **pw) 
 int cyd_db4(uint64_t p) {
     return db4(p);
 }
+unsigned cyd_segment_groups(const uint32_t *s, unsigned n, unsigned gbins, int16_t *out) {
+    if (!gbins || NFFT % gbins) return 0;
+    unsigned ng = NFFT / gbins, segs = n / NFFT;
+    int32_t si = 0, sq = 0;
+    for (unsigned j = 0; j < segs * NFFT; j++) {
+        si += sext10(s[j]);
+        sq += sext10(s[j] >> 10);
+    }
+    int mi = si / (int)(segs * NFFT), mq = sq / (int)(segs * NFFT);
+    for (unsigned g = 0; g < segs; g++) {
+        const uint32_t *p = s + g * NFFT;
+        for (int k = 0; k < NFFT; k++) {
+            int32_t i = sext10(p[k]) - mi, q = mq - sext10(p[k] >> 10);
+            fft_buf[2 * k] = clamp16((i * window[k]) >> 9);
+            fft_buf[2 * k + 1] = clamp16((q * window[k]) >> 9);
+        }
+        dsps_fft2r_sc16(fft_buf, NFFT);
+        dsps_bit_rev_sc16_ansi(fft_buf, NFFT);
+        for (int k = 0; k < NFFT; k++) {
+            int32_t re = fft_buf[2 * k], im = fft_buf[2 * k + 1];
+            power[k] = (uint32_t)(re * re) + (uint32_t)(im * im);
+        }
+        uint64_t edge = (power[3] + power[NFFT - 3]) / 2; /* DC notch as in spectrum_power */
+        power[0] = power[1] = power[2] = power[NFFT - 1] = power[NFFT - 2] = edge;
+        for (unsigned j = 0; j < ng; j++) {
+            uint64_t sum = 0;
+            for (unsigned b = 0; b < gbins; b++) sum += power[(j * gbins + b + NFFT / 2) % NFFT];
+            out[g * ng + j] = (int16_t)(db4(sum / gbins) - DB_OFFSET_Q4);
+        }
+    }
+    return segs;
+}
 
 static void fmt_khz(char *b, size_t n, int64_t khz) {
     unsigned k = (unsigned)(khz < 0 ? 0 : khz > 9999999 ? 9999999 : khz);
@@ -1535,6 +1567,7 @@ static void plugin_exit(void) {
     app->plugin->stop();
     app->plugin = NULL;
     app->paused = false;
+    apply_gain(); /* a plugin may have fixed the gain (ui_gain_fixed) */
     sdr_tune(app->target_mhz);
     app->tuned_mhz = app->target_mhz;
     apply_bandwidth();
@@ -1546,6 +1579,10 @@ static void plugin_exit(void) {
 
 void ui_exit_plugin(void) {
     plugin_exit();
+}
+
+void ui_gain_fixed(unsigned code) {
+    if (app->agc) sdr_gain_set(true, code > sdr_gain_max() ? sdr_gain_max() : code);
 }
 
 /* Capture for the plugin until its frame time is used up. */
@@ -2042,6 +2079,7 @@ static void take_screenshot(void) {
  *   shot ui      screenshot with the open LIST / popup / keypad
  *   ident <mhz> [save]  identify a signal as the FPV plugin does
  *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
+ *   wifichan            WI-FI CHANNELS statistics (CYD-WCH lines)
  *   identcell <cell>    FPV VIDEO scan: identify that cell (A7) now, busy or not
  *
  * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
@@ -2418,6 +2456,11 @@ static void usb_command(char *line) {
             printf("CYD-ERR identcell: open FPV VIDEO on its scan screen, cell like A7\n");
         else
             printf("CYD-OK identcell %s\n", a1);
+    } else if (!strcmp(cmd, "wifichan")) {
+        if (app->plugin != &plugin_wifi)
+            printf("CYD-ERR wifichan: open WI-FI CHANNELS first\n");
+        else
+            wifi_chan_usb_dump();
     } else if (!strcmp(cmd, "iq") && a1) {
         usb_iq((unsigned)atoi(a1), a2 ? (unsigned)atoi(a2) : 20);
     } else if (!strcmp(cmd, "hittest")) {
@@ -2428,7 +2471,7 @@ static void usb_command(char *line) {
     } else {
         printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
                " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
-               " iq <mhz> [20|80], identcell <cell>\n");
+               " iq <mhz> [20|80], identcell <cell>, wifichan\n");
     }
     fflush(stdout);
 }
