@@ -166,8 +166,9 @@ bool sd_save_screenshot(int width, int height, sd_row_source_t source, char *nam
         ESP_LOGW(TAG, "open %s: %d", path, errno);
         return false;
     }
-    static char buf[4096];
-    setvbuf(f, buf, _IOFBF, sizeof(buf));
+    static char *buf; /* PSRAM: no static RAM to spare */
+    if (!buf) buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    if (buf) setvbuf(f, buf, _IOFBF, 4096);
     bool ok = write_png(f, width, height, source);
     ok = (fclose(f) == 0) && ok;
     if (!ok) {

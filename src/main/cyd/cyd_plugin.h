@@ -11,7 +11,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
 
 #include "sdr_rx.h"
 
@@ -44,6 +44,8 @@ typedef struct {
      * at most PLUG_STATE_MAX bytes; state_load runs right after start() */
     size_t (*state_save)(uint8_t *buf, size_t n);
     void (*state_load)(const uint8_t *buf, size_t n);
+    /* no phone link windows while it runs (they hand the radio to Bluetooth for seconds) */
+    bool no_link;
 } plugin_t;
 #define PLUG_STATE_MAX 24
 
@@ -94,7 +96,11 @@ int cyd_db4(uint64_t p);
 extern const plugin_t plugin_fpv;
 extern const plugin_t plugin_radar;
 extern const plugin_t plugin_wifi;
+extern const plugin_t plugin_watch;
 /* USB "wifichan": the WI-FI CHANNELS statistics as CYD-WCH lines */
 void wifi_chan_usb_dump(void);
+/* USB "wifiwatch [mute <s>]": WI-FI WATCH state and events as CYD-WW lines;
+ * "mute" ignores the router's beacons for s seconds (tests the outage path) */
+void wifi_watch_usb(const char *a1, const char *a2);
 /* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
 bool fpv_ident_request(const char *cell, bool from_phone);

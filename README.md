@@ -206,6 +206,20 @@ share goes to the evidence log (`wifi_channels.csv`), so it can run all night.
 
 How it works and how it was tested: [docs/wifi-channels.md](docs/wifi-channels.md).
 
+### WI-FI WATCH: why does the Wi-Fi drop?
+
+Pick a network and leave the board next to it. It listens to the router's
+beacons, disconnect frames and channel switch announcements, measures the
+channel with the SDR, and (with **JOIN** and the password) pings the router
+and the internet. Each drop is stored with one cause: router changed channel
+(DFS radar), went silent (restart), forged or real disconnect frames,
+interference, overload, weak signal, router not answering, or internet down
+while the Wi-Fi works. Timeline of the last 10 minutes or 2 hours, details per
+event, and `wifi_watch.csv` in the evidence log. The password is kept on the
+board only after it worked.
+
+How it works and how it was tested: [docs/wifi-watch.md](docs/wifi-watch.md).
+
 ## Phone link: positions for what the board finds
 
 The board has no GPS. The **ESP-SDR Companion** Android app
@@ -258,6 +272,7 @@ python tools/cyd_usb.py COM12 ident 5745            identify a signal (as FPV VI
 python tools/cyd_usb.py COM12 identcell A7          FPV VIDEO: identify cell A7 now
 python tools/cyd_usb.py COM12 iq 5745 20 4 iq       4 raw captures as SigMF (no card)
 python tools/cyd_usb.py COM12 wifichan              WI-FI CHAN statistics per channel
+python tools/cyd_usb.py COM12 wifiwatch             WI-FI WATCH state and drops with causes
 python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT screenshots
 ```
 
@@ -423,6 +438,10 @@ copy of the new files for browsing. How the pieces fit together is in
   found a weak 40 MHz network on 165+169 that the chip itself can't decode.
   Not yet seen: a microwave oven (MAINS) or a STEADY signal
   (docs/wifi-channels.md).
+* **WI-FI WATCH** (0.7.0, 2026-11-21): listen-only watch of the home router
+  works (about 10 beacons/s, router load, airtime) and a simulated 4–5 s
+  beacon loss came out as ROUTER WENT SILENT with its evidence. JOIN (pings,
+  internet check) still needs a test with the password (docs/wifi-watch.md).
 * An exFAT card doesn't mount; the evidence log in flash and USB screenshots
   work without a card.
 * The band sweep and the 80 MHz display clock still need a check on

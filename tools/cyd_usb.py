@@ -13,6 +13,8 @@
     python cyd_usb.py COM12 ident <mhz> [save]     identify a signal as FPV VIDEO does
     python cyd_usb.py COM12 identcell <cell>       FPV VIDEO scan: identify that cell (A7) now, busy
         or not; tap it afterwards for the details panel
+    python cyd_usb.py COM12 wifiwatch [mute <s>]   WI-FI WATCH: state, pings, last seconds and the
+        drops with their causes ("mute": ignore the router's beacons s seconds, a test)
     python cyd_usb.py COM12 wifichan               WI-FI CHANNELS: airtime statistics of each
         channel measured so far (busy share and its kinds per mille, mains score, last listen)
     python cyd_usb.py COM12 iq <mhz> [20|80] [count] [outdir]
@@ -244,7 +246,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port")
     ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "ident", "identcell", "iq",
-                                           "wifichan", "monitor"])
+                                           "wifichan", "wifiwatch", "monitor"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--shots", help="monitor: directory for screenshots")
     ap.add_argument("--commands", help="monitor: file whose new lines are sent as commands")
@@ -344,6 +346,19 @@ def main():
                     if t.startswith("CYD-ERR"):
                         return 1
                     if t == "CYD-WCH END":
+                        return 0
+                    break
+        return 1
+    if a.command == "wifiwatch":
+        b.send(" ".join(["wifiwatch"] + a.args))
+        for t in b.lines(5):
+            for tag in ("CYD-ERR", "CYD-OK", "CYD-WW"):
+                if tag in t:  # a board log line can be cut by it
+                    t = t[t.index(tag):]
+                    print(t)
+                    if t.startswith("CYD-ERR"):
+                        return 1
+                    if t.startswith("CYD-OK") or t in ("CYD-WW END", "CYD-WW not running"):
                         return 0
                     break
         return 1

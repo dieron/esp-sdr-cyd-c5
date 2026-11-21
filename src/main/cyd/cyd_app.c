@@ -153,7 +153,7 @@ static const char *group_names[] = {"2.4 GHZ", "5 GHZ", "CELL+MORE", "TOOLS"};
 #define GROUPS 4
 #define GROUP_TOOLS 3
 
-static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi};
+static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi, &plugin_watch};
 #define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 
 static const unsigned range_choices[] = {40, 65, 90};
@@ -294,11 +294,11 @@ typedef struct {
     bool cfg_dirty;
     int64_t cfg_changed_ms;
     /* overlays for the current frame */
-    text_t text[96];
+    text_t text[112];
     int ntext;
-    rect_t rect[64];
+    rect_t rect[80];
     int nrect;
-    hit_t hit[64];
+    hit_t hit[80];
     int nhit;
 } app_t;
 
@@ -2021,7 +2021,9 @@ static void shot_row(int y, uint16_t *row) {
  * row of big-endian RGB565. */
 static void take_screenshot_to(bool sd, bool overlays) {
     static uint16_t row[W];
-    static char hex[W * 4 + 1];
+    static char *hex; /* PSRAM: no static RAM to spare */
+    if (!hex) hex = heap_caps_malloc(W * 4 + 1, MALLOC_CAP_SPIRAM);
+    if (!hex) return;
     static const char digits[] = "0123456789abcdef";
     bool paused = app->paused;
     app->paused = false; /* the picture shows the view, not the PAUSED label */
@@ -2080,6 +2082,7 @@ static void take_screenshot(void) {
  *   ident <mhz> [save]  identify a signal as the FPV plugin does
  *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
  *   wifichan            WI-FI CHANNELS statistics (CYD-WCH lines)
+ *   wifiwatch           WI-FI WATCH state and events (CYD-WW lines)
  *   identcell <cell>    FPV VIDEO scan: identify that cell (A7) now, busy or not
  *
  * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
@@ -2456,6 +2459,8 @@ static void usb_command(char *line) {
             printf("CYD-ERR identcell: open FPV VIDEO on its scan screen, cell like A7\n");
         else
             printf("CYD-OK identcell %s\n", a1);
+    } else if (!strcmp(cmd, "wifiwatch")) {
+        wifi_watch_usb(a1, a2);
     } else if (!strcmp(cmd, "wifichan")) {
         if (app->plugin != &plugin_wifi)
             printf("CYD-ERR wifichan: open WI-FI CHANNELS first\n");
@@ -2471,7 +2476,7 @@ static void usb_command(char *line) {
     } else {
         printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
                " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
-               " iq <mhz> [20|80], identcell <cell>, wifichan\n");
+               " iq <mhz> [20|80], identcell <cell>, wifichan, wifiwatch\n");
     }
     fflush(stdout);
 }
@@ -2756,7 +2761,7 @@ void cyd_app_run(void) {
         boot_key_poll();
         usb_poll();
         log_poll();
-        if (ble_link_due(app->plugin != NULL)) link_window();
+        if (!(app->plugin && app->plugin->no_link) && ble_link_due(app->plugin != NULL)) link_window();
         if (app->plugin)
             plugin_pass();
         else

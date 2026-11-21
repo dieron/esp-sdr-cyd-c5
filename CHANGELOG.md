@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.0 (2026-11-21)
+
+* **WI-FI WATCH**, a new tool (LIST → TOOLS, docs/wifi-watch.md): pick a
+  network, watch it for hours, and get the cause of every drop: router
+  changed channel (CSA, DFS), went silent, forged or real disconnect frames,
+  interference (SDR: not-Wi-Fi share, noise rise), overload, weak signal,
+  router not answering, internet down while the Wi-Fi works. Listen only, or
+  JOIN with the password (pings to the router and the internet, SNTP time).
+  The password is stored only once the join worked. Timeline (10 min / 2 h),
+  event details, `wifi_watch.csv` in the evidence log, notes when the router
+  kicks other devices.
+* USB `wifiwatch` (state, pings, events) and `wifiwatch mute <s>` (test).
+* The font has lower case and more symbols: network names show as they are.
+* Plugins can turn off phone link windows (`plugin_t.no_link`).
+* Three static buffers moved to PSRAM to make room for the IP stack.
+
 ## 0.6.0 (2026-11-16)
 
 * **WI-FI CHAN**, a new tool (LIST → TOOLS, docs/wifi-channels.md): the
