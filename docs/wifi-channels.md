@@ -33,6 +33,14 @@ by anything, and sorts that time by the shape of what was on the air.
 * **Active:** a group 10 dB over its noise, or two neighbours 7 dB over.
   At 9/6 dB quiet channels showed 0.3–1 % of false narrow bursts on the
   board.
+* **Weak wideband:** a distant Wi-Fi network 5–10 dB over the noise crosses
+  those thresholds only here and there, and its fragments read as scattered
+  narrow bursts (seen on the board: clusters of 7–11 dB "narrow" pieces in one
+  snapshot). So for each channel of the slice, when the median of its central
+  14 groups is 5 dB or more over the noise, the whole channel counts as one
+  burst. The median ignores a strong narrow burst inside. On quiet captures
+  that median sits at 1.9 ± 0.7 dB (the noise is a low quantile) and never
+  reached 5 dB; at 3.5 dB it fired in 3 % of segments.
 * **Busy:** a channel (its 20 MHz) is busy in a segment when any of its
   groups is active. Busy share = busy segments / all segments. Snapshots land
   at random moments, so this converges on the real airtime; channels sharing a
@@ -100,6 +108,16 @@ accuracy m (empty without a phone), band, then one column per channel
   found 4–11 networks on 1, 6 and 11. Mains scores 0.05–0.24 (no oven on).
 * 5 GHz: the home router's channels 36 and 44 at 3–6 %; the rest under 1 %
   (the noise false alarms that set the 10/7 dB thresholds).
+* 2026-11-21, with the weak-wideband test: 5 GHz 36–48 at 12–20 %, DFS
+  channels mostly 1–4 %, and 169/173 at 8–12 %: raw captures there show a
+  weak (6–10 dB) signal about 25 MHz wide on 5835 MHz, a 40 MHz Wi-Fi channel
+  (165+169) too weak for the chip to decode. On 2.4 GHz the band was busy
+  that day, 55–75 % on every channel: raw captures show strong (~48 dB) Wi-Fi
+  filling whole snapshots around channel 11 and another wide signal at
+  2402–2415 MHz. Restoring the tool after a reset works.
 * Raw captures saved with `cyd_usb.py COM12 iq <mhz> 80 12` and looked at on
   the PC set the thresholds and found the 802.11b humps.
+* `wifichan` also lists the last 32 narrow bursts (`CYD-WCHN`: frequency,
+  segment, snapshot of the visit, gap since the previous snapshot), which is
+  how the fragmented weak Wi-Fi was found.
 * Not yet seen: a microwave oven (the MAINS flag), a STEADY signal.

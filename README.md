@@ -418,8 +418,11 @@ copy of the new files for browsing. How the pieces fit together is in
 * **WI-FI CHAN** (0.6.0, 2026-11-16): at home 2.4 GHz channels read 7–19 %
   busy, mostly Wi-Fi, with Bluetooth advertising showing as narrow bursts on
   2402/2426/2480 MHz; on 5 GHz the router's channels 36 and 44 stand out and
-  the rest stay under 1 %. Not yet seen: a microwave oven (MAINS) or a
-  STEADY signal (docs/wifi-channels.md).
+  the rest stay under 1 %. A busier day (2026-11-21) read 55–75 % on 2.4 GHz,
+  which raw captures confirmed (strong Wi-Fi filling whole snapshots), and
+  found a weak 40 MHz network on 165+169 that the chip itself can't decode.
+  Not yet seen: a microwave oven (MAINS) or a STEADY signal
+  (docs/wifi-channels.md).
 * An exFAT card doesn't mount; the evidence log in flash and USB screenshots
   work without a card.
 * The band sweep and the 80 MHz display clock still need a check on

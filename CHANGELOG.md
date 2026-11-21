@@ -10,7 +10,10 @@
   20 and 80 MHz on 5 GHz); an activity strip; a Wi-Fi listen per channel
   (networks and frames heard); details per channel; the busy share of each
   channel every minute in the evidence log (`wifi_channels.csv`).
-* USB `wifichan` (`cyd_usb.py COM12 wifichan`): the statistics per channel.
+* USB `wifichan` (`cyd_usb.py COM12 wifichan`): the statistics per channel
+  and the last narrow bursts.
+* Weak Wi-Fi (5–10 dB) counts as one wide burst when a channel's median group
+  is 5 dB up; before, its fragments read as narrow bursts.
 * `cyd_segment_groups()` for plugins: short-time spectra of a snapshot.
   `ui_gain_fixed()`: a plugin can hold a fixed gain while AGC is selected.
 * The Wi-Fi listen of FPV VIDEO also counts distinct networks.

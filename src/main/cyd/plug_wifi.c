@@ -42,7 +42,8 @@ static const char *TAG = "wch";
 #define J_HI    55
 #define THR1_Q4 40                  /* one group 10 dB over its noise */
 #define THR2_Q4 28                  /* or two neighbours 7 dB (6/9 dB: ~0.5% false on quiet channels) */
-#define CAP_Q4  24                  /* a group's noise counts at most 6 dB over the slice's */
+#define WIDE_MED_Q4 20              /* or the median group of a channel 5 dB over (quiet: 1.9 +- 0.7 dB) */
+#define CAP_Q4  24                 /* a group's noise counts at most 6 dB over the slice's */
 #define WARMUP  4                   /* snapshots per slice before counting */
 #define VISIT   3                   /* snapshots per slice before retuning */
 #define MAXRUN  10
@@ -122,6 +123,16 @@ typedef struct {
     chstat_t cs[NCHAN];
     slice_t sl[NSLICE];
     int cur, visit;           /* slice being captured, snapshots so far */
+    int64_t last_end_us;      /* end of the previous snapshot */
+    uint32_t gap_us;          /* from it to the start of this one */
+    /* the last narrow bursts, for USB wifichan (what are they?) */
+    struct {
+        uint16_t slice_mhz;
+        uint8_t lo, hi, seg, visit;
+        int16_t peak_q4;
+        uint32_t gap_us;
+    } nr_log[32];
+    unsigned nr_n;
     int64_t listen_ms, log_ms;
     int listen_rr, listen_req;
     int info;                 /* details panel of this channel, -1 = closed */
@@ -344,6 +355,24 @@ static void analyze(const uint32_t *w, const plug_capture_t *c, int64_t t_us) {
                 on[j]++;
             }
         }
+        /* a weak wideband burst (distant Wi-Fi, 5-10 dB) crosses the group thresholds
+         * only here and there and would read as scattered narrow bursts (seen on the
+         * board): over each channel of the slice, a median group 5 dB up makes the
+         * whole channel one burst. The median ignores a strong narrow burst. */
+        for (int i = 0; i < band_count(); i++) {
+            const chdef_t *d = &st->ch[band_first() + i];
+            if (d->slice != st->cur) continue;
+            int16_t r[16];
+            int nr = 0;
+            for (int j = d->j0 + 1; j < d->j1; j++) r[nr++] = (int16_t)(g[j] - base[j]);
+            qsort(r, nr, sizeof(r[0]), cmp_i16);
+            if (r[nr / 2] < WIDE_MED_Q4) continue;
+            for (int j = d->j0 + 1; j < d->j1; j++)
+                if (!(m >> j & 1)) {
+                    m |= 1ull << j;
+                    on[j]++;
+                }
+        }
         act[s] = m;
     }
     /* steady: on in (nearly) every segment, snapshot after snapshot */
@@ -386,6 +415,16 @@ static void analyze(const uint32_t *w, const plug_capture_t *c, int64_t t_us) {
             r->cat = nst * 2 > nact ? CAT_STEADY : width >= 10 ? CAT_WIDE : width <= 3 ? CAT_NARROW : CAT_MID;
             if (r->cat == CAT_MID && !st->band5 && dsss_like(g, base, r, sl->mhz)) r->cat = CAT_WIDE;
             r->peak_q4 = (int16_t)pk;
+            if (r->cat == CAT_NARROW) {
+                unsigned k = st->nr_n++ % 32;
+                st->nr_log[k].slice_mhz = sl->mhz;
+                st->nr_log[k].lo = r->lo;
+                st->nr_log[k].hi = r->hi;
+                st->nr_log[k].seg = (uint8_t)s;
+                st->nr_log[k].visit = (uint8_t)st->visit;
+                st->nr_log[k].peak_q4 = r->peak_q4;
+                st->nr_log[k].gap_us = st->gap_us;
+            }
             if (r->cat == CAT_NARROW)
                 for (int k = r->lo; k <= r->hi; k++) sl->nar[k]++;
         }
@@ -471,6 +510,9 @@ static bool wch_plan(plug_capture_t *c) {
 }
 
 static void wch_process(const uint32_t *w, const plug_capture_t *c, int64_t t_end_us) {
+    int64_t t0_us = t_end_us - (int64_t)c->n / 80; /* 80 samples per us */
+    st->gap_us = st->last_end_us ? (uint32_t)(t0_us - st->last_end_us) : 0;
+    st->last_end_us = t_end_us;
     if (w && c->mhz == st->sl[st->cur].mhz) analyze(w, c, t_end_us);
     if (++st->visit >= VISIT) {
         st->visit = 0;
@@ -913,6 +955,14 @@ void wifi_chan_usb_dump(void) {
         for (int j = J_LO; j <= J_HI; j++)
             if (sl->steady_q8[j] >= STEADY_ON) printf(" %d", (sl->mhz - 40) * 1000 + j * 1250 + 625);
         printf("\n");
+    }
+    unsigned n = st->nr_n < 32 ? st->nr_n : 32;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned k = (st->nr_n - n + i) % 32;
+        printf("CYD-WCHN %u MHz %d-%d kHz seg %u visit %u peak %d dB gap %lu us\n", st->nr_log[k].slice_mhz,
+               (st->nr_log[k].slice_mhz - 40) * 1000 + st->nr_log[k].lo * 1250,
+               (st->nr_log[k].slice_mhz - 40) * 1000 + (st->nr_log[k].hi + 1) * 1250, st->nr_log[k].seg,
+               st->nr_log[k].visit, st->nr_log[k].peak_q4 / 4, (unsigned long)st->nr_log[k].gap_us);
     }
     printf("CYD-WCH END\n");
 }
