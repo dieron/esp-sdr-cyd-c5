@@ -58,6 +58,10 @@ static const char *TAG = "ww";
 #define TICK_US        100000   /* state check */
 #define PAUSE_US       400000   /* a longer gap between ticks: the loop was busy (USB, screenshot) */
 #define BEACON_LOST_US 1100000  /* ~10 beacons missed: the router is not heard */
+/* Joined, the Wi-Fi driver hands only some of its own router's beacons (2-3 a
+ * second, measured) to the promiscuous callback: there the link and the pings
+ * tell whether it works, and the beacons only need to come now and then. */
+#define BEACON_LOST_JOINED_US 3000000
 #define RELOCATE_US    6000000  /* listen-only: look for the router on other channels */
 #define RECOVER_US     3000000  /* back up this long: the outage is over */
 #define RF_EVERY_US    500000   /* SDR snapshot of the channel */
@@ -279,6 +283,10 @@ static TaskHandle_t ping_h;
 
 static int64_t now_us(void) {
     return esp_timer_get_time();
+}
+
+static int64_t beacon_lost_us(void) {
+    return st->passive ? BEACON_LOST_US : BEACON_LOST_JOINED_US;
 }
 
 static unsigned ch_mhz(unsigned ch) {
@@ -940,7 +948,8 @@ static void second_roll(void) {
     if (st->a_segs) {
         s.air = (uint8_t)(st->a_busy * 100 / st->a_segs);
         s.other = (uint8_t)(st->a_other * 100 / st->a_segs);
-        s.rise = (int8_t)(st->a_rise / 4);
+        int r = st->a_rise / 4;
+        s.rise = st->a_rise == -512 ? -128 : (int8_t)(r < -127 ? -127 : r > 127 ? 127 : r);
     } else {
         s.air = s.other = 255;
         s.rise = -128;
@@ -964,7 +973,8 @@ static void second_roll(void) {
     if (s.state == ST_OK) {
         bool warn = (s.rssi && s.rssi < -78) || (s.air != 255 && s.air >= 80) || (s.other != 255 && s.other >= 20) ||
                     s.gw_lost || s.net_lost || s.gw_rtt > 300 || s.net_rtt > 500 ||
-                    (st->ever_up && listening() && s.beacons < 5 && now_us() - st->resume_us > 2000000);
+                    (st->passive && st->ever_up && listening() && s.beacons < 5 &&
+                     now_us() - st->resume_us > 2000000);
         if (warn) s.state = ST_WARN;
     }
     st->sec[st->nsec % NSEC] = s;
@@ -1049,8 +1059,9 @@ static void watch_tick(int64_t now) {
     if (now - st->check_us >= TICK_US) {
         st->check_us = now;
         uint8_t m = 0;
-        bool heard_recently = air->last_beacon_us && now - air->last_beacon_us < BEACON_LOST_US;
-        bool just_resumed = now - st->resume_us < BEACON_LOST_US;
+        int64_t lost_us = beacon_lost_us();
+        bool heard_recently = air->last_beacon_us && now - air->last_beacon_us < lost_us;
+        bool just_resumed = now - st->resume_us < lost_us;
         if (st->passive) {
             if (st->ever_up && !heard_recently && !just_resumed && !st->scanning) m |= M_AIR;
             if (st->scanning && st->down) m |= st->cur.mask & M_AIR;
@@ -1130,13 +1141,19 @@ static void rf_analyze(const uint32_t *w, unsigned n) {
         if (g != RG / 2 && g != RG / 2 - 1) lw[nl++] = lowest[g]; /* skip the DC notch */
     qsort(lw, nl, sizeof(lw[0]), cmp_i16);
     int quiet = lw[nl / 2];
-    if (!st->base_x16) st->base_x16 = quiet * 16;
-    int rise = quiet - st->base_x16 / 16;
-    if (quiet * 16 < st->base_x16) st->base_x16 = (st->base_x16 * 3 + quiet * 16) / 4;
-    else if (!st->down) st->base_x16 += (quiet * 16 - st->base_x16) / 256;
+    /* the 16-bit FFT rounds an empty group to 0 power (about -500 dB): such a
+     * snapshot (seen right after a retune) says nothing about the noise floor */
+    bool quiet_ok = quiet > -1000;
     st->rf_caps++;
+    int rise = 0;
+    if (quiet_ok && st->rf_caps > 4) {
+        if (!st->base_x16) st->base_x16 = quiet * 16;
+        rise = quiet - st->base_x16 / 16;
+        if (quiet * 16 < st->base_x16) st->base_x16 = (st->base_x16 * 3 + quiet * 16) / 4;
+        else if (!st->down) st->base_x16 += (quiet * 16 - st->base_x16) / 256;
+    }
     if (st->rf_caps < 4) return;
-    if (rise > st->a_rise) st->a_rise = rise;
+    if (quiet_ok && rise > st->a_rise) st->a_rise = rise;
     int16_t fl[RG];
     int nf = 0;
     for (int g = RG_LO; g <= RG_HI; g++) fl[nf++] = (int16_t)(st->floor_x16[g] / 16);
@@ -1467,9 +1484,10 @@ static void build_watch(void) {
     }
     /* lamps */
     const sec_t *s = st->nsec ? &st->sec[(st->nsec - 1) % NSEC] : NULL;
-    bool heard = air->last_beacon_us && now - air->last_beacon_us < BEACON_LOST_US;
+    bool heard = air->last_beacon_us && now - air->last_beacon_us < beacon_lost_us();
     int ls = !st->ever_up && !heard ? ST_NONE : heard ? (s && s->rssi && s->rssi < -78 ? ST_WARN : ST_OK) : ST_DOWN;
-    if (heard && s) snprintf(v, sizeof(v), "%d DBM %u/S", s->rssi ? s->rssi : air->rssi_last, s->beacons);
+    if (heard && s && st->passive) snprintf(v, sizeof(v), "%d DBM %u/S", s->rssi ? s->rssi : air->rssi_last, s->beacons);
+    else if (heard) snprintf(v, sizeof(v), "%d DBM", s && s->rssi ? s->rssi : air->rssi_last);
     else snprintf(v, sizeof(v), "%s", st->scanning ? "SEARCHING" : "NOT HEARD");
     lamp(0, "ROUTER SIGNAL", ls, v);
     if (st->passive) {

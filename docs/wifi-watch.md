@@ -106,10 +106,18 @@ s seconds, to test the outage path.
 * `wifiwatch mute 5` / `mute 4`: outages of 4.0 / 4.2 s, classified ROUTER
   WENT SILENT with beacon gap, signal, airtime and load as evidence; event in
   the log; the watch came back by itself after a reset.
-* **Not yet tested**: JOIN (needs the password typed on the board): pings,
-  SNTP time, the board's own disconnects; whether SDR snapshots disturb a
-  joined link (turn **SDR** off if drops appear only with it on); real
-  disconnect frames, CSA and interference.
+* JOIN on the home router (5 GHz ch 44, password typed on the board): 34
+  minutes without a drop, router ping 3–5 ms, internet 7–11 ms, about 2 %
+  single pings lost (never 2 in a row). Joined, the driver passes only 2–3 of
+  its router's beacons a second to the listener, SDR on or off, so joined the
+  beacons only count as lost after 3 s and don't make a second "shaky".
+* Restart (reset over USB, twice): the board comes back to WI-FI WATCH and
+  rejoins with the saved password, no keyboard. The first join right after
+  boot fails (reason 203) and the retry gets the link about 15 s after power-up.
+* A bad first SDR snapshot after a retune (an empty FFT group, ~-500 dB) no
+  longer becomes the noise baseline.
+* **Not yet seen**: a real drop with disconnect frames, a channel switch or
+  interference; the board's own disconnects while joined.
 
 ## Limits
 
