@@ -35,7 +35,6 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
-#include "esp_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -46,12 +45,11 @@
 #include "nvs.h"
 
 #include "cyd_ble.h"
+#include "cyd_kbd.h"
+#include "cyd_net.h"
 #include "cyd_plugin.h"
 
 static const char *TAG = "ww";
-
-/* local time for the screen and the log (the board has no time zone setting) */
-#define WW_TZ "PST8PDT,M3.2.0,M11.1.0"
 
 /* ---------- tuning ---------- */
 
@@ -225,7 +223,6 @@ typedef struct {
     char pw[65];
     int layer;
     /* link */
-    esp_netif_t *netif;
     volatile bool sta_assoc, sta_ip;
     volatile uint8_t conn_ch;
     volatile uint16_t disc_reason;
@@ -275,7 +272,7 @@ typedef struct {
 static ww_t *st;
 static air_t *air;
 static ping_t *pg;
-static bool handlers_done, sntp_done;
+static bool handlers_done;
 static wifi_band_mode_t band_keep = WIFI_BAND_MODE_2G_ONLY;
 static TaskHandle_t ping_h;
 
@@ -585,6 +582,24 @@ static void saved_load(void) {
     }
 }
 
+/* the password of a network this tool joined before (for WI-FI SETUP) */
+bool wifi_watch_password(const char *ssid, char *out, size_t n) {
+    saved_t *s = heap_caps_calloc(1, sizeof(saved_t), MALLOC_CAP_SPIRAM);
+    size_t len = sizeof(*s);
+    nvs_handle_t h;
+    bool ok = false;
+    if (!s) return false;
+    if (nvs_open("espsdr", NVS_READONLY, &h) == ESP_OK) {
+        ok = nvs_get_blob(h, "wwatch", s, &len) == ESP_OK && len == sizeof(*s) && s->magic == SAVED_MAGIC &&
+             !s->passive && !strcmp(s->ssid, ssid);
+        nvs_close(h);
+    }
+    if (ok) snprintf(out, n, "%s", s->pw);
+    memset(s, 0, sizeof(*s));
+    free(s);
+    return ok;
+}
+
 static void saved_store(void) {
     nvs_handle_t h;
     st->net.magic = SAVED_MAGIC;
@@ -686,10 +701,7 @@ static void link_stop(void) {
 }
 
 static void connect_start(void) {
-    if (!st->netif) {
-        esp_netif_init();
-        st->netif = esp_netif_create_default_wifi_sta();
-    }
+    net_netif();
     /* a fresh STA start, so the network interface (created late) starts with it */
     esp_wifi_set_promiscuous(false);
     esp_wifi_set_mode(WIFI_MODE_NULL);
@@ -711,14 +723,6 @@ static void connect_start(void) {
     esp_wifi_get_mac(WIFI_IF_STA, air->me);
     st->connect_us = now_us();
     esp_wifi_connect();
-    if (!sntp_done) {
-        setenv("TZ", WW_TZ, 1);
-        tzset();
-        esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-        esp_sntp_setservername(0, "pool.ntp.org");
-        esp_sntp_init();
-        sntp_done = true;
-    }
 }
 
 static void stats_clear(void) {
@@ -760,10 +764,6 @@ static void watch_begin(void) {
         esp_wifi_get_mac(WIFI_IF_STA, air->me);
         promisc_on();
         esp_wifi_set_channel(st->ap_ch, WIFI_SECOND_CHAN_NONE);
-        if (!sntp_done) {
-            setenv("TZ", WW_TZ, 1);
-            tzset();
-        }
     }
     ESP_LOGI(TAG, "watching '%s' %02x:%02x:%02x:%02x:%02x:%02x ch %u, %s", st->net.ssid, st->net.bssid[0],
              st->net.bssid[1], st->net.bssid[2], st->net.bssid[3], st->net.bssid[4], st->net.bssid[5], st->ap_ch,
@@ -1029,6 +1029,7 @@ static void watch_tick(int64_t now) {
         if (st->sta_ip && !st->ever_up) {
             st->ever_up = true;
             saved_store(); /* the password works: keep it */
+            net_sntp_start();
             ESP_LOGI(TAG, "link up, network saved");
         }
     } else {
@@ -1358,38 +1359,13 @@ static void build_pick(void) {
     buttons4(l, 4, 0);
 }
 
-/* keyboard: 4 rows of 10; \x01 shift, \x02 symbols, \x03 delete, \x04 space */
-static const char *const kb[3][4] = {
-    {"1234567890", "qwertyuiop", "asdfghjkl\x03", "\x01zxcvbnm\x02\x04"},
-    {"1234567890", "QWERTYUIOP", "ASDFGHJKL\x03", "\x01ZXCVBNM\x02\x04"},
-    {"!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/\x03", "\x01?`~.,-_\x02\x04"},
-};
-#define KB_Y0 64
-#define KB_H  36
-
 static void build_pass(void) {
     char b[72];
     ui_text(64, 15, 1, ui_col.accent, "PASSWORD");
     snprintf(b, sizeof(b), "PASSWORD OF %.28s", st->net.ssid);
     ui_text(4, 29, 1, ui_col.dim, b);
-    ui_rect(2, 41, UI_W - 3, 59, ui_col.panel, true, ui_col.border);
-    size_t l = strlen(st->pw);
-    const char *show = l > 49 ? st->pw + l - 49 : st->pw;
-    snprintf(b, sizeof(b), "%s_", show);
-    ui_text(6, 47, 1, ui_col.text, b);
-    for (int r = 0; r < 4; r++) {
-        const char *row = kb[st->layer][r];
-        for (int k = 0; k < 10; k++) {
-            int x0 = k * 32, y0 = KB_Y0 + r * KB_H;
-            char c = row[k], lab[4] = {c, 0};
-            const char *label = lab;
-            if (c == 1) label = st->layer == 2 ? "abc" : st->layer ? "abc" : "ABC";
-            else if (c == 2) label = st->layer == 2 ? "abc" : "#+=";
-            else if (c == 3) label = "DEL";
-            else if (c == 4) label = "SPC";
-            ui_button(x0 + 1, y0 + 1, x0 + 31, y0 + KB_H - 2, ID_KEY + r * 10 + k, false, label);
-        }
-    }
+    kbd_field(st->pw);
+    kbd_build(ID_KEY, st->layer);
     static const char *const lb[] = {"BACK", "LISTEN ONLY", "JOIN"};
     buttons4(lb, 3, 4);
 }
@@ -1655,19 +1631,6 @@ static void ww_render_row(int y, uint16_t *row) {
     for (int x = 0; x < UI_W; x++) row[x] = bg;
 }
 
-static void key_press(char c) {
-    size_t l = strlen(st->pw);
-    if (c == 1) st->layer = st->layer == 0 ? 1 : 0;
-    else if (c == 2) st->layer = st->layer == 2 ? 0 : 2;
-    else if (c == 3) {
-        if (l) st->pw[l - 1] = 0;
-    } else if (l < 64) {
-        st->pw[l] = c == 4 ? ' ' : c;
-        st->pw[l + 1] = 0;
-        if (st->layer == 1) st->layer = 0; /* shift is for one letter */
-    }
-}
-
 static void ww_tap(int id, int x, int y) {
     (void)x, (void)y;
     int btn = id - ID_BTN;
@@ -1682,6 +1645,7 @@ static void ww_tap(int id, int x, int y) {
             target_set(p->ssid, p->bssid, p->ch);
             if (!same) st->net.pw[0] = 0;
             snprintf(st->pw, sizeof(st->pw), "%s", st->net.pw);
+            if (!st->pw[0]) net_known_password(p->ssid, st->pw, sizeof(st->pw)); /* as in WI-FI SETUP */
             st->layer = 0;
             st->scr = SCR_PASS;
             if (p->auth == WIFI_AUTH_OPEN) {
@@ -1699,9 +1663,8 @@ static void ww_tap(int id, int x, int y) {
         }
         break;
     case SCR_PASS:
-        if (id >= ID_KEY && id < ID_KEY + 40) {
-            int r = (id - ID_KEY) / 10, k = (id - ID_KEY) % 10;
-            key_press(kb[st->layer][r][k]);
+        if (id >= ID_KEY && id < ID_KEY + KBD_KEYS) {
+            kbd_key(id - ID_KEY, st->pw, sizeof(st->pw), &st->layer);
         } else if (btn == 0) {
             st->scr = SCR_PICK;
         } else if (btn == 1 || btn == 2) {

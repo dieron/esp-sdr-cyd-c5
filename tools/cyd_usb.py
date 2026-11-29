@@ -17,6 +17,7 @@
         drops with their causes ("mute": ignore the router's beacons s seconds, a test)
     python cyd_usb.py COM12 wifichan               WI-FI CHANNELS: airtime statistics of each
         channel measured so far (busy share and its kinds per mille, mains score, last listen)
+    python cyd_usb.py COM12 survey                 SURVEY: state and counts (no names or addresses)
     python cyd_usb.py COM12 iq <mhz> [20|80] [count] [outdir]
         raw captures (20 or 80 MS/s) saved as SigMF in outdir (default "iq"),
         for tools/fpv_iq_report.py: snapshots without an SD card
@@ -136,17 +137,28 @@ def cmd_ls(b, d):
     return entries
 
 
+def drain(b, quiet=1.0):
+    """Throw away what an interrupted transfer left behind (until the board is
+    quiet for a moment; its 5 s status line does not count)."""
+    for _ in b.lines(quiet):
+        pass
+
+
 def cmd_get(b, path, out):
+    drain(b)
     b.send("get " + path)
-    data, size = bytearray(), None
+    data, size, part = bytearray(), None, ""
     for t in b.lines(5):
-        if t.startswith("CYD-ERR"):
+        if "CYD-ERR" in t:
             print(t, file=sys.stderr)
             return 1
-        if t.startswith("CYD-FILE BEGIN"):
-            size = int(t.split()[2])
-        elif t.startswith("CYD-FILE END"):
-            crc = int(t.split()[2], 16)
+        if "CYD-FILE BEGIN" in t:
+            size = int(t[t.index("CYD-FILE BEGIN"):].split()[2])
+            continue
+        if size is None:
+            continue
+        if "CYD-FILE END" in t:
+            crc = int(t[t.index("CYD-FILE END"):].split()[2], 16)
             if size != len(data) or zlib.crc32(data) & 0xFFFFFFFF != crc:
                 print(f"{path}: transfer error (size {len(data)}/{size})", file=sys.stderr)
                 return 1
@@ -154,8 +166,14 @@ def cmd_get(b, path, out):
                 f.write(data)
             print(f"{path} -> {out} ({len(data)} bytes)")
             return 0
-        elif t.startswith("CYD-FILE ") and size is not None:
-            data += bytes.fromhex(t[9:])
+        # a line holds 256 bytes; a log line of another task may cut it in two
+        want = 2 * min(256, size - len(data))
+        i = t.find("CYD-FILE ")
+        hx = re.match(r"[0-9a-f]*", t[i + 9:] if i >= 0 else t).group(0)
+        part = hx if i >= 0 else part + hx if part else ""
+        if want and len(part) >= want:
+            data += bytes.fromhex(part[:want])
+            part = ""
     print(f"{path}: no reply", file=sys.stderr)
     return 1
 
@@ -246,7 +264,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port")
     ap.add_argument("command", choices=["shot", "ls", "get", "getdir", "tap", "info", "log", "logclear", "ident", "identcell", "iq",
-                                           "wifichan", "wifiwatch", "monitor"])
+                                           "wifichan", "wifiwatch", "survey", "monitor"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--shots", help="monitor: directory for screenshots")
     ap.add_argument("--commands", help="monitor: file whose new lines are sent as commands")
@@ -359,6 +377,18 @@ def main():
                     if t.startswith("CYD-ERR"):
                         return 1
                     if t.startswith("CYD-OK") or t in ("CYD-WW END", "CYD-WW not running"):
+                        return 0
+                    break
+        return 1
+    if a.command == "survey":
+        b.send("survey")
+        for t in b.lines(3):
+            for tag in ("CYD-ERR", "CYD-SV"):
+                if tag in t:
+                    print(t[t.index(tag):])
+                    if tag == "CYD-ERR" or "not running" in t:
+                        return 1
+                    if "CYD-SVC" in t:
                         return 0
                     break
         return 1

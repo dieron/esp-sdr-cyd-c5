@@ -20,12 +20,13 @@ CONFIG_SPIRAM=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 
 # Phone link (docs/ble-gps-protocol.md): NimBLE GATT peripheral, one connection.
+# SURVEY also scans (observer).
 # Internal RAM ends 0x40820000 (RF dump bank), so the host allocates from PSRAM
 # and the controller runs from flash.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
-CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_GATT_CLIENT=n
@@ -38,3 +39,12 @@ CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
 # Library mallocs over 512 bytes go to PSRAM: the BLE controller takes its
 # message buffers from the little internal heap the RF dump bank leaves.
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+
+# Ask the time server at once instead of after a random delay of up to 5 s.
+CONFIG_LWIP_SNTP_STARTUP_DELAY=n
+
+# Little internal RAM is DMA capable (the RF dump bank takes 128 KB): Wi-Fi and
+# the IP stack use PSRAM where they can, fewer receive buffers, no access point.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n

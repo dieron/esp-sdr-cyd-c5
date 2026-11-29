@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_rom_crc.h"
 #include "hal/usb_serial_jtag_ll.h"
@@ -34,6 +35,7 @@
 #include "cyd_ble.h"
 #include "cyd_display.h"
 #include "cyd_font.h"
+#include "cyd_net.h"
 #include "cyd_plugin.h"
 #include "cyd_sd.h"
 #include "cyd_touch.h"
@@ -153,7 +155,8 @@ static const char *group_names[] = {"2.4 GHZ", "5 GHZ", "CELL+MORE", "TOOLS"};
 #define GROUPS 4
 #define GROUP_TOOLS 3
 
-static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi, &plugin_watch};
+static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi, &plugin_watch,
+                                           &plugin_survey};
 #define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 
 static const unsigned range_choices[] = {40, 65, 90};
@@ -1581,6 +1584,38 @@ void ui_exit_plugin(void) {
     plugin_exit();
 }
 
+/* Clicks: LEDC timer and channel 1 on the speaker (0 is the backlight), cut
+ * off by a one-shot timer. */
+static esp_timer_handle_t click_timer;
+static void click_end(void *arg) {
+    (void)arg;
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
+}
+void ui_click(unsigned hz, unsigned ms) {
+    if (!click_timer) {
+        ledc_timer_config_t tc = {.speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = LEDC_TIMER_1,
+                                  .duty_resolution = LEDC_TIMER_10_BIT, .freq_hz = 1000, .clk_cfg = LEDC_AUTO_CLK};
+        ledc_channel_config_t cc = {.speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_1,
+                                    .timer_sel = LEDC_TIMER_1, .gpio_num = CYD_SPEAKER, .duty = 0};
+        esp_timer_create_args_t ta = {.callback = click_end, .name = "click"};
+        if (ledc_timer_config(&tc) != ESP_OK || ledc_channel_config(&cc) != ESP_OK ||
+            esp_timer_create(&ta, &click_timer) != ESP_OK) {
+            click_timer = NULL;
+            return;
+        }
+    }
+    esp_timer_stop(click_timer);
+    ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_1, hz < 100 ? 100 : hz);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 512);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+    esp_timer_start_once(click_timer, (uint64_t)ms * 1000);
+}
+void ui_click_off(void) {
+    if (!click_timer) return;
+    esp_timer_stop(click_timer);
+    click_end(NULL);
+}
+
 void ui_gain_fixed(unsigned code) {
     if (app->agc) sdr_gain_set(true, code > sdr_gain_max() ? sdr_gain_max() : code);
 }
@@ -1686,14 +1721,15 @@ static void fill_menu_labels(void) {
     snprintf(p->label[5], sizeof(p->label[0]), "LIGHT %u%%", bright_choices[app->bright_idx]);
     snprintf(p->label[6], sizeof(p->label[0]), "FLIP SCREEN");
     snprintf(p->label[7], sizeof(p->label[0]), "TOUCH CAL");
-    snprintf(p->label[8], sizeof(p->label[0]), "HELP");
+    snprintf(p->label[8], sizeof(p->label[0]), "WI-FI SETUP");
+    snprintf(p->label[9], sizeof(p->label[0]), "HELP");
 }
 
 static void open_menu_popup(void) {
     popup_t *p = &app->pop;
     p->kind = POP_MENU;
     p->title = "MENU";
-    p->n = 9;
+    p->n = 10;
     p->sel = -1;
     fill_menu_labels();
     popup_layout(3, 100, 30, 1);
@@ -1774,7 +1810,11 @@ static void popup_pick(int i) {
             app->overlay = OV_NONE;
             touch_calibrate();
             break;
-        case 8: app->overlay = OV_HELP; break;
+        case 8:
+            app->overlay = OV_NONE;
+            plugin_enter(&plugin_setup);
+            break;
+        case 9: app->overlay = OV_HELP; break;
         }
         if (app->overlay == OV_POPUP) fill_menu_labels();
         break;
@@ -2083,6 +2123,7 @@ static void take_screenshot(void) {
  *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
  *   wifichan            WI-FI CHANNELS statistics (CYD-WCH lines)
  *   wifiwatch           WI-FI WATCH state and events (CYD-WW lines)
+ *   survey              SURVEY state (CYD-SV line)
  *   identcell <cell>    FPV VIDEO scan: identify that cell (A7) now, busy or not
  *
  * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
@@ -2461,6 +2502,8 @@ static void usb_command(char *line) {
             printf("CYD-OK identcell %s\n", a1);
     } else if (!strcmp(cmd, "wifiwatch")) {
         wifi_watch_usb(a1, a2);
+    } else if (!strcmp(cmd, "survey")) {
+        survey_usb();
     } else if (!strcmp(cmd, "wifichan")) {
         if (app->plugin != &plugin_wifi)
             printf("CYD-ERR wifichan: open WI-FI CHANNELS first\n");
@@ -2476,7 +2519,7 @@ static void usb_command(char *line) {
     } else {
         printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
                " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
-               " iq <mhz> [20|80], identcell <cell>, wifichan, wifiwatch\n");
+               " iq <mhz> [20|80], identcell <cell>, wifichan, wifiwatch, survey\n");
     }
     fflush(stdout);
 }
@@ -2651,6 +2694,7 @@ void cyd_early_init(void) {
     if (!app->wf) app->wf = heap_caps_calloc(WF_H, W, MALLOC_CAP_INTERNAL);
     assert(app->wf);
     colours_init();
+    net_init();
     bool have_cfg = settings_load();
     if (!have_cfg) memset(&app->cfg, 0, sizeof(app->cfg));
     app->flipped = have_cfg && app->cfg.flipped;
@@ -2736,6 +2780,14 @@ void cyd_app_run(void) {
     app->overlay = OV_NONE;
     app->hit_pressed = HIT_NONE;
     app->list_last = app->list_last_tool = -1;
+    if (net_boot_sync() && net_have()) {
+        for (int i = 0; i < app->ntext; i++)
+            if (!strncmp(app->text[i].s, "STARTING", 8))
+                snprintf(app->text[i].s, sizeof(app->text[i].s), "SETTING THE CLOCK OVER WI-FI...");
+        lcd_draw_rows(0, H, splash_row, NULL);
+        lcd_wait_idle();
+        ESP_LOGI(TAG, "clock at start: %s", net_sync_blocking(12000) ? "set" : "not set");
+    }
     sdr_tune(app->tuned_mhz);
     apply_bandwidth();
     apply_gain();

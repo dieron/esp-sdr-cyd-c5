@@ -29,6 +29,11 @@ static bool sd_mount(void) {
     if (card) return true;
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI2_HOST;
+    /* One sector for good: with Bluetooth and Wi-Fi up, the driver's own
+     * buffer per transfer may find no DMA memory (writes then fail). */
+    static void *sector;
+    if (!sector) sector = heap_caps_aligned_alloc(4, 512, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    host.dma_aligned_buffer = sector;
     sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
     slot.gpio_cs = CYD_SD_CS;
     slot.host_id = SPI2_HOST;

@@ -61,3 +61,25 @@ void ble_link_timing(uint32_t adv_ms, uint32_t max_ms);
 uint16_t ble_boot_number(void);
 /* Counters for diagnostics. */
 void ble_stats(uint32_t *fixes, uint32_t *hits_sent, uint32_t *hits_queued, uint32_t *connects);
+
+/* ---------- SURVEY: the radio stays with Bluetooth and Wi-Fi ---------- */
+
+/* A lasting window (SDR released, caller in charge of the radio): the board
+ * advertises slowly and a phone may stay connected, sending positions. */
+void ble_session_open(void);
+void ble_session_close(void);
+/* Now and then: advertising that could not start (host not ready) is tried again. */
+void ble_session_poll(void);
+/* Passive scan, every advertisement reported (NimBLE task). addr in printing order. */
+typedef void (*ble_adv_cb_t)(const uint8_t *addr, uint8_t addr_type, uint8_t adv_type, int8_t rssi, const uint8_t *ad,
+                             uint8_t len);
+bool ble_scan_start(ble_adv_cb_t cb);
+void ble_scan_stop(void);
+bool ble_scanning(void);
+/* Time written by a phone to the set-time characteristic (the Lilka survey
+ * app's service, sync page), oldest first. */
+typedef struct {
+    int64_t t_us, epoch_ms;
+    int16_t tz_min;
+} ble_anchor_t;
+bool ble_take_anchor(ble_anchor_t *a);

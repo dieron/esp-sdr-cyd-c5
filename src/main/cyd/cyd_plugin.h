@@ -9,9 +9,10 @@
  * targets go to tap(). The status bar keeps a BACK button, the plugin name and
  * the frame rate; BOOT still pauses and takes screenshots. */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.8.0"
 
 #include "sdr_rx.h"
 
@@ -67,6 +68,10 @@ void ui_button(int x0, int y0, int x1, int y1, int id, bool on, const char *labe
 void ui_message(const char *m);
 bool ui_message_active(void);
 void ui_exit_plugin(void);
+/* A short click on the speaker (does not block). */
+void ui_click(unsigned hz, unsigned ms);
+/* Silence, and the amplifier input held low again. */
+void ui_click_off(void);
 /* waterfall colour scale, index 0..255 */
 uint16_t ui_heat(int i);
 uint16_t ui_rgb(uint8_t r, uint8_t g, uint8_t b);
@@ -97,10 +102,17 @@ extern const plugin_t plugin_fpv;
 extern const plugin_t plugin_radar;
 extern const plugin_t plugin_wifi;
 extern const plugin_t plugin_watch;
+extern const plugin_t plugin_survey;
+/* not in the TOOLS list: MENU -> WI-FI SETUP */
+extern const plugin_t plugin_setup;
 /* USB "wifichan": the WI-FI CHANNELS statistics as CYD-WCH lines */
 void wifi_chan_usb_dump(void);
 /* USB "wifiwatch [mute <s>]": WI-FI WATCH state and events as CYD-WW lines;
  * "mute" ignores the router's beacons for s seconds (tests the outage path) */
 void wifi_watch_usb(const char *a1, const char *a2);
+/* The password of a network WI-FI WATCH joined (false: not known). */
+bool wifi_watch_password(const char *ssid, char *out, size_t n);
+/* USB "survey": state of the SURVEY tool as a CYD-SV line */
+void survey_usb(void);
 /* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
 bool fpv_ident_request(const char *cell, bool from_phone);

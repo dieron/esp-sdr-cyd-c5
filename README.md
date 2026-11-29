@@ -67,7 +67,7 @@ Toolbar:
 | PEAK | Peak hold on/off (yellow trace) |
 | BAND | 2.4 GHz ↔ 5 GHz. Each band remembers its last frequency. |
 | LIST | Presets in three tabs: 2.4 GHz, 5 GHz, cellular and more, plus TOOLS. It opens as you left it: same tab, each tab at its scroll position, the last preset or tool you picked marked |
-| MENU | Pause, screenshot, marker to peak, display range 40/65/90 dB, waterfall speed, backlight, flip screen, touch calibration, help |
+| MENU | Pause, screenshot, marker to peak, display range 40/65/90 dB, waterfall speed, backlight, flip screen, touch calibration, WI-FI SETUP, help |
 
 The **BOOT** key: tap to pause, hold 1 s for a screenshot, hold 4 s for touch
 calibration.
@@ -220,6 +220,29 @@ board only after it worked.
 
 How it works and how it was tested: [docs/wifi-watch.md](docs/wifi-watch.md).
 
+### SURVEY: record the Wi-Fi and Bluetooth around, and find one of them
+
+The Lilka's survey app on this board, with 5 GHz added. It listens on every
+Wi-Fi channel in turn and to Bluetooth LE (passively: nothing is sent to
+anybody), shows what is around now, and records every sighting to the SD card
+once you tap START. Tap an access point or a device to **FIND** it: level,
+WARMER / COLDER and clicks while you walk. **CARD** uploads finished sessions
+to the survey service. Details: [docs/survey.md](docs/survey.md).
+
+## WI-FI SETUP: network, clock, upload server
+
+MENU → **WI-FI SETUP**. Choose a network and type its password; it is saved
+only once the board got an address with it, so a typo never replaces a
+password that works. The SDR and Wi-Fi share the radio, so the board is online
+only while a screen needs it: here, SURVEY (clock and upload) and WI-FI WATCH
+(which joins by itself but knows the password).
+
+* **CLOCK** is set by a time server whenever the board is online; **TIME
+  ZONE** cycles through the zones (daylight saving included).
+* **SET AT START**: join at power-on, set the clock, leave (up to 12 s).
+* **SURVEY SERVER** and **TOKEN**: where SURVEY uploads. The stored token is
+  never shown, only its last four characters.
+
 ## Phone link: positions for what the board finds
 
 The board has no GPS. The **ESP-SDR Companion** Android app
@@ -273,6 +296,7 @@ python tools/cyd_usb.py COM12 identcell A7          FPV VIDEO: identify cell A7 
 python tools/cyd_usb.py COM12 iq 5745 20 4 iq       4 raw captures as SigMF (no card)
 python tools/cyd_usb.py COM12 wifichan              WI-FI CHAN statistics per channel
 python tools/cyd_usb.py COM12 wifiwatch             WI-FI WATCH state and drops with causes
+python tools/cyd_usb.py COM12 survey                SURVEY state (counts only)
 python tools/cyd_usb.py COM12 monitor --shots shots print the log; save BOOT screenshots
 ```
 
@@ -442,6 +466,10 @@ copy of the new files for browsing. How the pieces fit together is in
   works (about 10 beacons/s, router load, airtime) and a simulated 4–5 s
   beacon loss came out as ROUTER WENT SILENT with its evidence. JOIN (pings,
   internet check) still needs a test with the password (docs/wifi-watch.md).
+* **SURVEY and WI-FI SETUP** (0.8.0): recording, lists, FIND, joining and the
+  clock work on the board (2026-11-28); a recorded session loads in the survey
+  service's ingest code. A 15 minute recording lost nothing and was
+  uploaded from the board to the service (docs/survey.md).
 * An exFAT card doesn't mount; the evidence log in flash and USB screenshots
   work without a card.
 * The band sweep and the 80 MHz display clock still need a check on

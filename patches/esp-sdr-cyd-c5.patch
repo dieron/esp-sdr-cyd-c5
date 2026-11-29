@@ -14,10 +14,10 @@ index 1b19d83..e622f64 100644
 +idf_build_set_property(CYD_LCD_SPI_MHZ "${CYD_LCD_SPI_MHZ}")
  project(esp_sdr)
 diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
-index bb82010..25112e2 100644
+index bb82010..6972199 100644
 --- a/main/CMakeLists.txt
 +++ b/main/CMakeLists.txt
-@@ -65,10 +65,31 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
+@@ -65,10 +65,32 @@ if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32s31")
      list(APPEND sources "common/burst_gain_table.c")
  endif()
  
@@ -30,7 +30,8 @@ index bb82010..25112e2 100644
 +    endif()
 +    list(APPEND sources "cyd/cyd_app.c" "cyd/cyd_display.c" "cyd/cyd_touch.c" "cyd/cyd_font.c" "cyd/cyd_sd.c"
 +        "cyd/fpv_dsp.c" "cyd/plug_fpv.c" "cyd/rdr_dsp.c" "cyd/plug_radar.c" "cyd/cyd_ble.c"
-+        "cyd/fpv_ident.c" "cyd/plug_wifi.c" "cyd/plug_watch.c")
++        "cyd/fpv_ident.c" "cyd/plug_wifi.c" "cyd/plug_watch.c"
++        "cyd/cyd_net.c" "cyd/cyd_kbd.c" "cyd/plug_setup.c" "cyd/sv_core.c" "cyd/plug_survey.c")
 +    list(APPEND target_includes "cyd")
 +    list(APPEND dependencies esp_driver_spi esp_driver_ledc fatfs sdmmc esp_driver_sdspi vfs esp_partition bt esp_netif lwip)
 +endif()
@@ -51,10 +52,10 @@ index bb82010..25112e2 100644
  # is also the artifact exporter's source of revision and UTC build time.
 diff --git a/main/cyd/cyd_app.c b/main/cyd/cyd_app.c
 new file mode 100644
-index 0000000..33561c8
+index 0000000..64ec56f
 --- /dev/null
 +++ b/main/cyd/cyd_app.c
-@@ -0,0 +1,2839 @@
+@@ -0,0 +1,2891 @@
 +/* ESP-SDR on the NM-CYD-C5: a touch-screen spectrum analyzer and waterfall
 + * for the 2.4 GHz and 5 GHz bands, using the ESP32-C5's own Wi-Fi receiver.
 + *
@@ -74,6 +75,7 @@ index 0000000..33561c8
 +#include <string.h>
 +
 +#include "driver/gpio.h"
++#include "driver/ledc.h"
 +#include "driver/usb_serial_jtag.h"
 +#include "esp_rom_crc.h"
 +#include "hal/usb_serial_jtag_ll.h"
@@ -91,6 +93,7 @@ index 0000000..33561c8
 +#include "cyd_ble.h"
 +#include "cyd_display.h"
 +#include "cyd_font.h"
++#include "cyd_net.h"
 +#include "cyd_plugin.h"
 +#include "cyd_sd.h"
 +#include "cyd_touch.h"
@@ -210,7 +213,8 @@ index 0000000..33561c8
 +#define GROUPS 4
 +#define GROUP_TOOLS 3
 +
-+static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi, &plugin_watch};
++static const plugin_t *const plugins[] = {&plugin_fpv, &plugin_radar, &plugin_wifi, &plugin_watch,
++                                           &plugin_survey};
 +#define PLUGIN_COUNT (int)(sizeof(plugins) / sizeof(plugins[0]))
 +
 +static const unsigned range_choices[] = {40, 65, 90};
@@ -1638,6 +1642,38 @@ index 0000000..33561c8
 +    plugin_exit();
 +}
 +
++/* Clicks: LEDC timer and channel 1 on the speaker (0 is the backlight), cut
++ * off by a one-shot timer. */
++static esp_timer_handle_t click_timer;
++static void click_end(void *arg) {
++    (void)arg;
++    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
++}
++void ui_click(unsigned hz, unsigned ms) {
++    if (!click_timer) {
++        ledc_timer_config_t tc = {.speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = LEDC_TIMER_1,
++                                  .duty_resolution = LEDC_TIMER_10_BIT, .freq_hz = 1000, .clk_cfg = LEDC_AUTO_CLK};
++        ledc_channel_config_t cc = {.speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_1,
++                                    .timer_sel = LEDC_TIMER_1, .gpio_num = CYD_SPEAKER, .duty = 0};
++        esp_timer_create_args_t ta = {.callback = click_end, .name = "click"};
++        if (ledc_timer_config(&tc) != ESP_OK || ledc_channel_config(&cc) != ESP_OK ||
++            esp_timer_create(&ta, &click_timer) != ESP_OK) {
++            click_timer = NULL;
++            return;
++        }
++    }
++    esp_timer_stop(click_timer);
++    ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_1, hz < 100 ? 100 : hz);
++    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 512);
++    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
++    esp_timer_start_once(click_timer, (uint64_t)ms * 1000);
++}
++void ui_click_off(void) {
++    if (!click_timer) return;
++    esp_timer_stop(click_timer);
++    click_end(NULL);
++}
++
 +void ui_gain_fixed(unsigned code) {
 +    if (app->agc) sdr_gain_set(true, code > sdr_gain_max() ? sdr_gain_max() : code);
 +}
@@ -1743,14 +1779,15 @@ index 0000000..33561c8
 +    snprintf(p->label[5], sizeof(p->label[0]), "LIGHT %u%%", bright_choices[app->bright_idx]);
 +    snprintf(p->label[6], sizeof(p->label[0]), "FLIP SCREEN");
 +    snprintf(p->label[7], sizeof(p->label[0]), "TOUCH CAL");
-+    snprintf(p->label[8], sizeof(p->label[0]), "HELP");
++    snprintf(p->label[8], sizeof(p->label[0]), "WI-FI SETUP");
++    snprintf(p->label[9], sizeof(p->label[0]), "HELP");
 +}
 +
 +static void open_menu_popup(void) {
 +    popup_t *p = &app->pop;
 +    p->kind = POP_MENU;
 +    p->title = "MENU";
-+    p->n = 9;
++    p->n = 10;
 +    p->sel = -1;
 +    fill_menu_labels();
 +    popup_layout(3, 100, 30, 1);
@@ -1831,7 +1868,11 @@ index 0000000..33561c8
 +            app->overlay = OV_NONE;
 +            touch_calibrate();
 +            break;
-+        case 8: app->overlay = OV_HELP; break;
++        case 8:
++            app->overlay = OV_NONE;
++            plugin_enter(&plugin_setup);
++            break;
++        case 9: app->overlay = OV_HELP; break;
 +        }
 +        if (app->overlay == OV_POPUP) fill_menu_labels();
 +        break;
@@ -2140,6 +2181,7 @@ index 0000000..33561c8
 + *   iq <mhz> [20|80]    one raw capture (CYD-IQ lines)
 + *   wifichan            WI-FI CHANNELS statistics (CYD-WCH lines)
 + *   wifiwatch           WI-FI WATCH state and events (CYD-WW lines)
++ *   survey              SURVEY state (CYD-SV line)
 + *   identcell <cell>    FPV VIDEO scan: identify that cell (A7) now, busy or not
 + *
 + * The ESP32-C5 has only the USB serial/JTAG port (no USB device stack), so the
@@ -2518,6 +2560,8 @@ index 0000000..33561c8
 +            printf("CYD-OK identcell %s\n", a1);
 +    } else if (!strcmp(cmd, "wifiwatch")) {
 +        wifi_watch_usb(a1, a2);
++    } else if (!strcmp(cmd, "survey")) {
++        survey_usb();
 +    } else if (!strcmp(cmd, "wifichan")) {
 +        if (app->plugin != &plugin_wifi)
 +            printf("CYD-ERR wifichan: open WI-FI CHANNELS first\n");
@@ -2533,7 +2577,7 @@ index 0000000..33561c8
 +    } else {
 +        printf("CYD-ERR commands: shot, shotsd, ls [dir], get <path>, tap <x> <y>, log, logclear, info, gps,"
 +               " fixnow, hittest, linkwin <adv_ms> <max_ms>, ident <mhz> [save],"
-+               " iq <mhz> [20|80], identcell <cell>, wifichan, wifiwatch\n");
++               " iq <mhz> [20|80], identcell <cell>, wifichan, wifiwatch, survey\n");
 +    }
 +    fflush(stdout);
 +}
@@ -2708,6 +2752,7 @@ index 0000000..33561c8
 +    if (!app->wf) app->wf = heap_caps_calloc(WF_H, W, MALLOC_CAP_INTERNAL);
 +    assert(app->wf);
 +    colours_init();
++    net_init();
 +    bool have_cfg = settings_load();
 +    if (!have_cfg) memset(&app->cfg, 0, sizeof(app->cfg));
 +    app->flipped = have_cfg && app->cfg.flipped;
@@ -2793,6 +2838,14 @@ index 0000000..33561c8
 +    app->overlay = OV_NONE;
 +    app->hit_pressed = HIT_NONE;
 +    app->list_last = app->list_last_tool = -1;
++    if (net_boot_sync() && net_have()) {
++        for (int i = 0; i < app->ntext; i++)
++            if (!strncmp(app->text[i].s, "STARTING", 8))
++                snprintf(app->text[i].s, sizeof(app->text[i].s), "SETTING THE CLOCK OVER WI-FI...");
++        lcd_draw_rows(0, H, splash_row, NULL);
++        lcd_wait_idle();
++        ESP_LOGI(TAG, "clock at start: %s", net_sync_blocking(12000) ? "set" : "not set");
++    }
 +    sdr_tune(app->tuned_mhz);
 +    apply_bandwidth();
 +    apply_gain();
@@ -2896,10 +2949,10 @@ index 0000000..33561c8
 +}
 diff --git a/main/cyd/cyd_ble.c b/main/cyd/cyd_ble.c
 new file mode 100644
-index 0000000..55137cc
+index 0000000..74d9ee2
 --- /dev/null
 +++ b/main/cyd/cyd_ble.c
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,669 @@
 +/* Phone link over BLE (NimBLE, GATT peripheral). The companion app connects,
 + * writes FIX records (position and time) and receives HIT records by
 + * indication. Protocol: docs/ble-gps-protocol.md (version 1). */
@@ -2936,6 +2989,12 @@ index 0000000..55137cc
 +static const ble_uuid128_t uuid_hit = UUID_C5D7(0x0004);
 +static const ble_uuid128_t uuid_info = UUID_C5D7(0x0005);
 +static const ble_uuid128_t uuid_req = UUID_C5D7(0x0006);
++/* Time from a phone's browser, as the Lilka survey app takes it:
++ * service f7a3c2d0-1b4e-4c9a-9d61-2e8f5a0b7c31, characteristic ...d1... */
++#define UUID_F7A3(x)                                                                                           \
++    BLE_UUID128_INIT(0x31, 0x7c, 0x0b, 0x5a, 0x8f, 0x2e, 0x61, 0x9d, 0x9a, 0x4c, 0x4e, 0x1b, (x), 0xc2, 0xa3, 0xf7)
++static const ble_uuid128_t uuid_time_svc = UUID_F7A3(0xd0);
++static const ble_uuid128_t uuid_time_set = UUID_F7A3(0xd1);
 +
 +#define HITQ 64
 +#define HIT_LEN 32
@@ -2990,6 +3049,12 @@ index 0000000..55137cc
 +static uint32_t win_max_ms = 4000;
 +#define WIN_LINGER_MS 150
 +static volatile bool win_open;
++static volatile bool session; /* ble_session_open() */
++/* set-time writes waiting for the app task (under lock) */
++static ble_anchor_t anchor_q[4];
++static uint8_t anchor_n;
++static volatile ble_adv_cb_t scan_cb;
++static volatile bool scanning;
 +static uint32_t win_t0, win_fix0, win_conn0, win_done_ms, last_win_end;
 +static bool phone_seen;
 +static unsigned misses;
@@ -3044,6 +3109,19 @@ index 0000000..55137cc
 +        portEXIT_CRITICAL(&lock);
 +        return 0;
 +    }
++    if (which == 7 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
++        ble_anchor_t a = {.t_us = esp_timer_get_time()};
++        uint8_t b[10];
++        uint16_t len = 0;
++        ble_hs_mbuf_to_flat(ctxt->om, b, sizeof(b), &len);
++        if (len < 8) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
++        a.epoch_ms = (int64_t)((uint64_t)get32(b + 4) << 32 | get32(b));
++        a.tz_min = len >= 10 ? (int16_t)get16(b + 8) : 0;
++        portENTER_CRITICAL(&lock);
++        if (session && anchor_n < 4) anchor_q[anchor_n++] = a;
++        portEXIT_CRITICAL(&lock);
++        return 0;
++    }
 +    if (which == 5 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
 +        char s[40];
 +        int n = snprintf(s, sizeof(s), "ESP-SDR-C5 %s proto 1", FW_VERSION);
@@ -3066,6 +3144,17 @@ index 0000000..55137cc
 +                 .val_handle = &h_hit},
 +                {.uuid = &uuid_info.u, .access_cb = access_cb, .arg = (void *)5, .flags = BLE_GATT_CHR_F_READ},
 +                {.uuid = &uuid_req.u, .access_cb = access_cb, .arg = (void *)6, .flags = BLE_GATT_CHR_F_WRITE},
++                {0},
++            },
++    },
++    /* last, so the handles above stay as phones know them */
++    {
++        .type = BLE_GATT_SVC_TYPE_PRIMARY,
++        .uuid = &uuid_time_svc.u,
++        .characteristics =
++            (struct ble_gatt_chr_def[]){
++                {.uuid = &uuid_time_set.u, .access_cb = access_cb, .arg = (void *)7,
++                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
 +                {0},
 +            },
 +    },
@@ -3190,10 +3279,21 @@ index 0000000..55137cc
 +    r.name = (uint8_t *)dev_name;
 +    r.name_len = strlen(dev_name);
 +    r.name_is_complete = 1;
++    if (session) { /* 31 bytes: the second service and a short name */
++        r.uuids128 = (ble_uuid128_t *)&uuid_time_svc;
++        r.num_uuids128 = 1;
++        r.uuids128_is_complete = 1;
++        r.name_len = 7; /* "ESP-SDR" */
++        r.name_is_complete = 0;
++    }
 +    ble_gap_adv_rsp_set_fields(&r);
 +    /* 30-40 ms: the window is short, the phone must see it at once */
 +    struct ble_gap_adv_params p = {.conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN,
 +                                   .itvl_min = 48, .itvl_max = 64};
++    if (session) { /* no hurry: 160-200 ms, as little air time as possible */
++        p.itvl_min = 256;
++        p.itvl_max = 320;
++    }
 +    rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
 +    advertising = rc == 0;
 +    if (rc) ESP_LOGW(TAG, "adv start %d", rc);
@@ -3440,12 +3540,94 @@ index 0000000..55137cc
 +    if (adv_ms >= 300 && adv_ms <= 20000) win_adv_ms = adv_ms;
 +    if (max_ms >= win_adv_ms && max_ms <= 30000) win_max_ms = max_ms;
 +}
++
++/* ---------- SURVEY ---------- */
++
++void ble_session_open(void) {
++    if (!started || session) return;
++    session = true;
++    win_t0 = ms_now();
++    win_fix0 = n_fix;
++    win_conn0 = n_conn;
++    portENTER_CRITICAL(&lock);
++    anchor_n = 0;
++    portEXIT_CRITICAL(&lock);
++    win_open = true;
++    advertise();
++}
++
++void ble_session_close(void) {
++    if (!session) return;
++    ble_scan_stop();
++    ble_link_close();
++    session = false;
++}
++
++void ble_session_poll(void) {
++    static uint32_t last;
++    uint32_t now = ms_now();
++    if (!session || advertising || conn != CONN_NONE || now - last < 1000) return;
++    last = now;
++    advertise();
++}
++
++static int scan_gap_cb(struct ble_gap_event *ev, void *arg) {
++    (void)arg;
++    if (ev->type == BLE_GAP_EVENT_DISC) {
++        const struct ble_gap_disc_desc *d = &ev->disc;
++        ble_adv_cb_t cb = scan_cb;
++        uint8_t a[6];
++        for (int i = 0; i < 6; i++) a[i] = d->addr.val[5 - i];
++        if (cb) cb(a, d->addr.type, d->event_type, d->rssi, d->data, d->length_data);
++    } else if (ev->type == BLE_GAP_EVENT_DISC_COMPLETE) {
++        scanning = false;
++    }
++    return 0;
++}
++
++bool ble_scan_start(ble_adv_cb_t cb) {
++    if (!synced) return false;
++    if (scanning) return true;
++    scan_cb = cb;
++    /* passive (nothing transmitted), 50 of every 60 ms, repeats included */
++    struct ble_gap_disc_params p = {.itvl = 0x60, .window = 0x50, .passive = 1, .filter_duplicates = 0};
++    scanning = true;
++    int rc = ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &p, scan_gap_cb, NULL);
++    if (rc) {
++        scanning = false;
++        ESP_LOGW(TAG, "scan start %d", rc);
++    }
++    return rc == 0;
++}
++
++void ble_scan_stop(void) {
++    if (scanning) {
++        int rc = ble_gap_disc_cancel();
++        if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "scan stop %d", rc);
++    }
++    scanning = false;
++    scan_cb = NULL;
++}
++
++bool ble_scanning(void) { return scanning; }
++
++bool ble_take_anchor(ble_anchor_t *a) {
++    portENTER_CRITICAL(&lock);
++    bool have = anchor_n > 0;
++    if (have) {
++        *a = anchor_q[0];
++        anchor_n--;
++        memmove(anchor_q, anchor_q + 1, anchor_n * sizeof(anchor_q[0]));
++    }
++    portEXIT_CRITICAL(&lock);
++    return have;
++}
 diff --git a/main/cyd/cyd_ble.h b/main/cyd/cyd_ble.h
 new file mode 100644
-index 0000000..af63bb8
+index 0000000..b09aef5
 --- /dev/null
 +++ b/main/cyd/cyd_ble.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,85 @@
 +/* Phone link over BLE: position and time from the companion app, hits back to
 + * it. Protocol: docs/ble-gps-protocol.md (version 1). */
 +#pragma once
@@ -3509,6 +3691,28 @@ index 0000000..af63bb8
 +uint16_t ble_boot_number(void);
 +/* Counters for diagnostics. */
 +void ble_stats(uint32_t *fixes, uint32_t *hits_sent, uint32_t *hits_queued, uint32_t *connects);
++
++/* ---------- SURVEY: the radio stays with Bluetooth and Wi-Fi ---------- */
++
++/* A lasting window (SDR released, caller in charge of the radio): the board
++ * advertises slowly and a phone may stay connected, sending positions. */
++void ble_session_open(void);
++void ble_session_close(void);
++/* Now and then: advertising that could not start (host not ready) is tried again. */
++void ble_session_poll(void);
++/* Passive scan, every advertisement reported (NimBLE task). addr in printing order. */
++typedef void (*ble_adv_cb_t)(const uint8_t *addr, uint8_t addr_type, uint8_t adv_type, int8_t rssi, const uint8_t *ad,
++                             uint8_t len);
++bool ble_scan_start(ble_adv_cb_t cb);
++void ble_scan_stop(void);
++bool ble_scanning(void);
++/* Time written by a phone to the set-time characteristic (the Lilka survey
++ * app's service, sync page), oldest first. */
++typedef struct {
++    int64_t t_us, epoch_ms;
++    int16_t tz_min;
++} ble_anchor_t;
++bool ble_take_anchor(ble_anchor_t *a);
 diff --git a/main/cyd/cyd_board.h b/main/cyd/cyd_board.h
 new file mode 100644
 index 0000000..c3f3b4b
@@ -3933,12 +4137,580 @@ index 0000000..f025c0a
 +
 +/* 35 characters ('#' = ink), row-major, or NULL for blank. */
 +const char *font_glyph(char c);
+diff --git a/main/cyd/cyd_kbd.c b/main/cyd/cyd_kbd.c
+new file mode 100644
+index 0000000..ada59f1
+--- /dev/null
++++ b/main/cyd/cyd_kbd.c
+@@ -0,0 +1,54 @@
++/* On-screen keyboard shared by WI-FI SETUP and WI-FI WATCH (cyd_kbd.h). */
++#include "cyd_kbd.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#include "cyd_plugin.h"
++
++/* \x01 shift, \x02 symbols, \x03 delete, \x04 space */
++static const char *const kb[3][4] = {
++    {"1234567890", "qwertyuiop", "asdfghjkl\x03", "\x01zxcvbnm\x02\x04"},
++    {"1234567890", "QWERTYUIOP", "ASDFGHJKL\x03", "\x01ZXCVBNM\x02\x04"},
++    {"!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/\x03", "\x01?`~.,-_\x02\x04"},
++};
++
++void kbd_build(int id0, int layer) {
++    for (int r = 0; r < 4; r++) {
++        const char *row = kb[layer][r];
++        for (int k = 0; k < 10; k++) {
++            int x0 = k * 32, y0 = KBD_Y0 + r * KBD_H;
++            char c = row[k], lab[4] = {c, 0};
++            const char *label = lab;
++            if (c == 1) label = layer ? "abc" : "ABC";
++            else if (c == 2) label = layer == 2 ? "abc" : "#+=";
++            else if (c == 3) label = "DEL";
++            else if (c == 4) label = "SPC";
++            ui_button(x0 + 1, y0 + 1, x0 + 31, y0 + KBD_H - 2, id0 + r * 10 + k, false, label);
++        }
++    }
++}
++
++void kbd_field(const char *text) {
++    char b[56];
++    ui_rect(2, 41, UI_W - 3, 59, ui_col.panel, true, ui_col.border);
++    size_t l = strlen(text);
++    /* a text item holds 47 characters */
++    snprintf(b, sizeof(b), "%s_", l > 46 ? text + l - 46 : text);
++    ui_text(6, 47, 1, ui_col.text, b);
++}
++
++void kbd_key(int key, char *buf, size_t max, int *layer) {
++    if (key < 0 || key >= KBD_KEYS) return;
++    char c = kb[*layer][key / 10][key % 10];
++    size_t l = strlen(buf);
++    if (c == 1) *layer = *layer == 0 ? 1 : 0;
++    else if (c == 2) *layer = *layer == 2 ? 0 : 2;
++    else if (c == 3) {
++        if (l) buf[l - 1] = 0;
++    } else if (l + 1 < max) {
++        buf[l] = c == 4 ? ' ' : c;
++        buf[l + 1] = 0;
++        if (*layer == 1) *layer = 0; /* shift is for one letter */
++    }
++}
+diff --git a/main/cyd/cyd_kbd.h b/main/cyd/cyd_kbd.h
+new file mode 100644
+index 0000000..3cbf77c
+--- /dev/null
++++ b/main/cyd/cyd_kbd.h
+@@ -0,0 +1,15 @@
++#pragma once
++/* On-screen keyboard for plugins: 4 rows of 10 keys, full width. */
++#include <stddef.h>
++
++#define KBD_Y0   64
++#define KBD_H    36
++#define KBD_KEYS 40
++
++/* Draws the keys as ui_button()s with ids id0 .. id0 + KBD_KEYS - 1. layer: 0
++ * lower case, 1 upper case (for one letter), 2 symbols. */
++void kbd_build(int id0, int layer);
++/* The text line above the keys (its end when it is long). */
++void kbd_field(const char *text);
++/* Key 0..39 was tapped: edits buf (at most max - 1 characters) and *layer. */
++void kbd_key(int key, char *buf, size_t max, int *layer);
+diff --git a/main/cyd/cyd_net.c b/main/cyd/cyd_net.c
+new file mode 100644
+index 0000000..4032dc2
+--- /dev/null
++++ b/main/cyd/cyd_net.c
+@@ -0,0 +1,407 @@
++/* Wi-Fi connection, clock and upload server settings (cyd_net.h). */
++#include "cyd_net.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "esp_event.h"
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_sntp.h"
++#include "esp_timer.h"
++#include "esp_wifi.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "nvs.h"
++
++#include "cyd_display.h"
++#include "cyd_plugin.h"
++#include "cyd_sd.h"
++#include "sv_core.h"
++
++static const char *TAG = "net";
++
++#define JOIN_TIMEOUT_US 25000000
++#define RETRY_US        1500000
++
++static const struct {
++    const char *name, *tz;
++} zones[] = {
++    {"PACIFIC", "PST8PDT,M3.2.0,M11.1.0"},
++    {"MOUNTAIN", "MST7MDT,M3.2.0,M11.1.0"},
++    {"ARIZONA", "MST7"},
++    {"CENTRAL", "CST6CDT,M3.2.0,M11.1.0"},
++    {"EASTERN", "EST5EDT,M3.2.0,M11.1.0"},
++    {"ALASKA", "AKST9AKDT,M3.2.0,M11.1.0"},
++    {"HAWAII", "HST10"},
++    {"UTC", "UTC0"},
++    {"UK", "GMT0BST,M3.5.0/1,M10.5.0"},
++    {"C EUROPE", "CET-1CEST,M3.5.0,M10.5.0/3"},
++    {"KYIV", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
++};
++#define NZONE (sizeof(zones) / sizeof(zones[0]))
++
++#define NET_MAGIC 0x4e455431u /* "NET1" */
++typedef struct {
++    uint32_t magic;
++    char ssid[33];
++    char pw[NET_PW_MAX];
++    uint8_t zone, boot_sync;
++    char url[NET_URL_MAX];
++    char token[NET_TOKEN_MAX];
++} net_cfg_t;
++
++/* PSRAM: there is no static RAM to spare */
++typedef struct {
++    net_cfg_t cfg;
++    char cand_ssid[33], cand_pw[NET_PW_MAX];
++    bool cand;
++    bool taken;
++    wifi_band_mode_t band_keep;
++    /* connection, from the event task */
++    volatile bool active, assoc, got_ip;
++    volatile uint32_t ip;
++    volatile uint16_t reason;
++    volatile uint32_t disc_n;
++    uint32_t disc_seen;
++    net_state_t state;
++    int64_t t0, try_us;
++    bool wrong_pw;
++    /* clock, from the time server task */
++    volatile int64_t sync_t_us, sync_epoch_ms;
++    esp_netif_t *netif;
++} net_t;
++static net_t *nt;
++
++/* ---------- settings ---------- */
++
++static void save(void) {
++    nvs_handle_t h;
++    nt->cfg.magic = NET_MAGIC;
++    lcd_wait_idle(); /* no SPI interrupts while the flash cache is off */
++    if (nvs_open("espsdr", NVS_READWRITE, &h) != ESP_OK) return;
++    nvs_set_blob(h, "net", &nt->cfg, sizeof(nt->cfg));
++    nvs_commit(h);
++    nvs_close(h);
++}
++
++static void tz_apply(void) {
++    setenv("TZ", zones[nt->cfg.zone].tz, 1);
++    tzset();
++}
++
++void net_init(void) {
++    nt = heap_caps_calloc(1, sizeof(net_t), MALLOC_CAP_SPIRAM);
++    if (!nt) nt = calloc(1, sizeof(net_t));
++    if (!nt) abort();
++    nvs_handle_t h;
++    size_t len = sizeof(nt->cfg);
++    if (nvs_open("espsdr", NVS_READONLY, &h) == ESP_OK) {
++        if (nvs_get_blob(h, "net", &nt->cfg, &len) != ESP_OK || len != sizeof(nt->cfg) || nt->cfg.magic != NET_MAGIC)
++            memset(&nt->cfg, 0, sizeof(nt->cfg));
++        nvs_close(h);
++    }
++    if (nt->cfg.zone >= NZONE) nt->cfg.zone = 0;
++    tz_apply();
++}
++
++bool net_have(void) {
++    return nt->cfg.ssid[0] || nt->cand;
++}
++
++const char *net_ssid(void) {
++    return nt->cand ? nt->cand_ssid : nt->cfg.ssid;
++}
++
++bool net_known_password(const char *ssid, char *out, size_t n) {
++    if (nt->cfg.ssid[0] && !strcmp(ssid, nt->cfg.ssid)) {
++        snprintf(out, n, "%s", nt->cfg.pw);
++        return true;
++    }
++    return wifi_watch_password(ssid, out, n);
++}
++
++void net_candidate(const char *ssid, const char *pw) {
++    snprintf(nt->cand_ssid, sizeof(nt->cand_ssid), "%s", ssid);
++    snprintf(nt->cand_pw, sizeof(nt->cand_pw), "%s", pw);
++    nt->cand = true;
++}
++
++void net_candidate_drop(void) {
++    nt->cand = false;
++    memset(nt->cand_pw, 0, sizeof(nt->cand_pw));
++}
++
++void net_forget(void) {
++    net_candidate_drop();
++    memset(nt->cfg.ssid, 0, sizeof(nt->cfg.ssid));
++    memset(nt->cfg.pw, 0, sizeof(nt->cfg.pw));
++    save();
++}
++
++/* ---------- connection ---------- */
++
++static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
++    (void)arg;
++    if (!nt->active) return;
++    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
++        nt->assoc = true;
++    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
++        const wifi_event_sta_disconnected_t *e = data;
++        nt->reason = e->reason;
++        nt->assoc = nt->got_ip = false;
++        nt->ip = 0;
++        nt->disc_n++;
++    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
++        const ip_event_got_ip_t *e = data;
++        nt->ip = e->ip_info.ip.addr;
++        nt->got_ip = true;
++    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
++        nt->got_ip = false;
++        nt->ip = 0;
++    }
++}
++
++esp_netif_t *net_netif(void) {
++    if (!nt->netif) {
++        esp_netif_init();
++        nt->netif = esp_netif_create_default_wifi_sta();
++        esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL);
++        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL);
++        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_event, NULL);
++    }
++    return nt->netif;
++}
++
++void net_radio_take(void) {
++    if (nt->taken) return;
++    nt->taken = true;
++    esp_log_level_set(TAG, ESP_LOG_INFO); /* the receiver mutes the others at start */
++    sdr_release();
++    esp_wifi_get_band_mode(&nt->band_keep);
++    esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
++    esp_wifi_set_mode(WIFI_MODE_STA);
++}
++
++void net_radio_give(void) {
++    if (!nt->taken) return;
++    net_down();
++    nt->taken = false;
++    esp_wifi_set_promiscuous(false);
++    esp_wifi_set_promiscuous_rx_cb(NULL);
++    esp_wifi_set_mode(WIFI_MODE_NULL);
++    esp_wifi_set_band_mode(nt->band_keep);
++    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
++    sdr_release(); /* the next capture sets the receiver up again */
++}
++
++void net_up(void) {
++    nt->state = NET_FAILED;
++    nt->reason = 0;
++    nt->wrong_pw = false;
++    if (!net_have() || !net_netif()) return;
++    /* a fresh STA start, so the network interface (created late) starts with it */
++    esp_wifi_set_promiscuous(false);
++    nt->active = false;
++    esp_wifi_set_mode(WIFI_MODE_NULL);
++    esp_wifi_set_mode(WIFI_MODE_STA);
++    wifi_bandwidths_t bw = {.ghz_2g = WIFI_BW20, .ghz_5g = WIFI_BW20};
++    esp_wifi_set_bandwidths(WIFI_IF_STA, &bw);
++    wifi_config_t cfg = {0};
++    const char *pw = nt->cand ? nt->cand_pw : nt->cfg.pw;
++    memcpy(cfg.sta.ssid, net_ssid(), strlen(net_ssid()));
++    memcpy(cfg.sta.password, pw, strlen(pw));
++    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
++    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
++    cfg.sta.threshold.authmode = pw[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
++    cfg.sta.pmf_cfg.capable = true;
++    cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
++    cfg.sta.failure_retry_cnt = 1;
++    esp_wifi_set_config(WIFI_IF_STA, &cfg);
++    nt->assoc = nt->got_ip = false;
++    nt->ip = 0;
++    nt->disc_seen = nt->disc_n;
++    nt->t0 = nt->try_us = esp_timer_get_time();
++    nt->active = true;
++    nt->state = NET_JOINING;
++    esp_wifi_connect();
++    ESP_LOGI(TAG, "joining");
++}
++
++void net_down(void) {
++    if (nt->state == NET_OFF) return;
++    nt->active = false;
++    if (esp_sntp_enabled()) esp_sntp_stop();
++    esp_wifi_disconnect();
++    nt->assoc = nt->got_ip = false;
++    nt->ip = 0;
++    nt->state = NET_OFF;
++}
++
++net_state_t net_poll(void) {
++    int64_t now = esp_timer_get_time();
++    if (nt->state == NET_JOINING) {
++        if (nt->disc_n != nt->disc_seen) {
++            nt->disc_seen = nt->disc_n;
++            uint16_t r = nt->reason;
++            ESP_LOGI(TAG, "join attempt failed: reason %u", r);
++            if (r == 15 || r == 202 || r == 204 || r == 210) nt->wrong_pw = true;
++        }
++        if (nt->got_ip) {
++            nt->state = NET_UP;
++            ESP_LOGI(TAG, "online after %lld ms", (long long)((now - nt->t0) / 1000));
++            if (nt->cand) { /* it works: keep it */
++                memset(nt->cfg.ssid, 0, sizeof(nt->cfg.ssid));
++                memset(nt->cfg.pw, 0, sizeof(nt->cfg.pw));
++                snprintf(nt->cfg.ssid, sizeof(nt->cfg.ssid), "%s", nt->cand_ssid);
++                snprintf(nt->cfg.pw, sizeof(nt->cfg.pw), "%s", nt->cand_pw);
++                net_candidate_drop();
++                save();
++            }
++            net_sntp_start();
++        } else if (now - nt->t0 > JOIN_TIMEOUT_US) {
++            net_down();
++            nt->state = NET_FAILED;
++        } else if (!nt->assoc && now - nt->try_us > RETRY_US && nt->reason) {
++            nt->try_us = now;
++            esp_wifi_connect();
++        }
++    } else if (nt->state == NET_UP && !nt->got_ip) {
++        nt->state = NET_FAILED;
++    }
++    return nt->state;
++}
++
++const char *net_fail_text(void) {
++    if (!net_have()) return "NO NETWORK SET UP";
++    if (nt->wrong_pw) return "WRONG PASSWORD?";
++    if (nt->reason == 201) return "NETWORK NOT FOUND";
++    return nt->reason ? "COULD NOT JOIN" : "TIMED OUT";
++}
++
++uint32_t net_ip(void) {
++    return nt->state == NET_UP ? nt->ip : 0;
++}
++
++/* ---------- clock ---------- */
++
++static void on_time(struct timeval *tv) {
++    /* both clocks at the same moment: the system clock was just set to tv */
++    struct timeval now;
++    gettimeofday(&now, NULL);
++    (void)tv;
++    nt->sync_epoch_ms = (int64_t)now.tv_sec * 1000 + now.tv_usec / 1000;
++    nt->sync_t_us = esp_timer_get_time();
++}
++
++void net_sntp_start(void) {
++    if (esp_sntp_enabled()) esp_sntp_stop();
++    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
++    esp_sntp_setservername(0, "pool.ntp.org");
++    esp_sntp_set_sync_mode(SNTP_SYNC_MODE_IMMED);
++    esp_sntp_set_time_sync_notification_cb(on_time);
++    esp_sntp_init();
++}
++
++bool net_clock(int64_t *t_us, int64_t *epoch_ms) {
++    if (!nt->sync_t_us) return false;
++    if (t_us) *t_us = nt->sync_t_us;
++    if (epoch_ms) *epoch_ms = nt->sync_epoch_ms;
++    return true;
++}
++
++int net_tz_minutes(void) {
++    time_t t = time(NULL);
++    struct tm l, g;
++    localtime_r(&t, &l);
++    gmtime_r(&t, &g);
++    return sv_tz_minutes(l.tm_yday, l.tm_hour, l.tm_min, g.tm_yday, g.tm_hour, g.tm_min);
++}
++
++const char *net_tz_name(void) {
++    return zones[nt->cfg.zone].name;
++}
++
++void net_tz_next(void) {
++    nt->cfg.zone = (uint8_t)((nt->cfg.zone + 1) % NZONE);
++    tz_apply();
++    save();
++}
++
++bool net_boot_sync(void) {
++    return nt->cfg.boot_sync;
++}
++
++void net_boot_sync_set(bool on) {
++    nt->cfg.boot_sync = on;
++    save();
++}
++
++bool net_sync_blocking(uint32_t ms) {
++    int64_t end = esp_timer_get_time() + (int64_t)ms * 1000, t = 0;
++    bool ok = false;
++    net_radio_take();
++    net_up();
++    while (esp_timer_get_time() < end && net_poll() != NET_FAILED) {
++        ok = net_clock(&t, NULL);
++        if (ok) break;
++        vTaskDelay(pdMS_TO_TICKS(50));
++    }
++    net_radio_give();
++    return ok;
++}
++
++/* ---------- upload server ---------- */
++
++const char *net_url(void) {
++    return nt->cfg.url;
++}
++
++const char *net_token(void) {
++    return nt->cfg.token;
++}
++
++void net_server_set(const char *url, const char *token) {
++    if (url) snprintf(nt->cfg.url, sizeof(nt->cfg.url), "%s", url);
++    if (token) snprintf(nt->cfg.token, sizeof(nt->cfg.token), "%s", token);
++    save();
++}
++
++bool net_import_conf(void) {
++    lcd_wait_idle();
++    if (!sd_card_ready()) return false;
++    FILE *f = fopen("/sd/survey.conf", "r");
++    if (!f) return false;
++    char line[192];
++    bool any = false;
++    while (fgets(line, sizeof(line), f)) {
++        char *e = line + strlen(line);
++        while (e > line && (unsigned char)e[-1] <= ' ') *--e = 0;
++        char *v = strchr(line, '=');
++        if (!v) continue;
++        *v++ = 0;
++        char *k = line;
++        while (*k == ' ') k++;
++        if (!strncmp(k, "export ", 7)) k += 7;
++        size_t l = strlen(v);
++        if (l >= 2 && (v[0] == '"' || v[0] == '\'') && v[l - 1] == v[0]) {
++            v[l - 1] = 0;
++            v++;
++        }
++        bool url = !strcmp(k, "api_url"), tok = !strcmp(k, "api_token") || !strcmp(k, "SURVEY_TOKEN");
++        l = strlen(v);
++        if ((url && l < NET_URL_MAX) || (tok && l < NET_TOKEN_MAX)) {
++            net_server_set(url ? v : NULL, tok ? v : NULL);
++            any = true;
++        }
++    }
++    memset(line, 0, sizeof(line));
++    fclose(f);
++    remove("/sd/survey.conf"); /* a token must not stay on the card */
++    ESP_LOGI(TAG, "survey.conf %s and deleted", any ? "imported" : "not usable");
++    return any;
++}
+diff --git a/main/cyd/cyd_net.h b/main/cyd/cyd_net.h
+new file mode 100644
+index 0000000..3c274ad
+--- /dev/null
++++ b/main/cyd/cyd_net.h
+@@ -0,0 +1,68 @@
++#pragma once
++/* The board's Wi-Fi connection, clock and upload server: system settings
++ * (MENU -> WI-FI SETUP, plug_setup.c), used by the tools that need a network.
++ *
++ * The SDR and Wi-Fi share one radio, so the board is online only while
++ * somebody holds the radio: net_radio_take(), net_up(), net_poll() until
++ * NET_UP, ..., net_down(), net_radio_give(). All calls from the app task. */
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "esp_netif.h"
++
++#define NET_PW_MAX    65
++#define NET_URL_MAX   96
++#define NET_TOKEN_MAX 96
++
++typedef enum { NET_OFF, NET_JOINING, NET_UP, NET_FAILED } net_state_t;
++
++/* At boot: settings from NVS, time zone. */
++void net_init(void);
++
++/* ---------- the network ---------- */
++bool net_have(void);
++const char *net_ssid(void);
++/* Password on record for a network (this one, or WI-FI WATCH's). */
++bool net_known_password(const char *ssid, char *out, size_t n);
++/* Use this network for the next net_up(). It replaces the saved one only once
++ * the board got an IP address with it: a wrong password never replaces a
++ * working one. */
++void net_candidate(const char *ssid, const char *pw);
++void net_candidate_drop(void);
++void net_forget(void);
++
++/* ---------- the connection ---------- */
++void net_radio_take(void); /* from the SDR, all bands */
++void net_radio_give(void); /* also drops the connection */
++void net_up(void);
++void net_down(void);
++net_state_t net_poll(void);
++/* "TIMED OUT", "WRONG PASSWORD?": why NET_FAILED */
++const char *net_fail_text(void);
++/* 0 while not connected, network byte order */
++uint32_t net_ip(void);
++/* The one STA interface (WI-FI WATCH joins by itself). NULL: no memory. */
++esp_netif_t *net_netif(void);
++
++/* ---------- the clock ---------- */
++/* Start (again) asking the time servers; needs an IP address. */
++void net_sntp_start(void);
++/* Set by a time server since boot: the last moment it was, on both clocks. */
++bool net_clock(int64_t *t_us, int64_t *epoch_ms);
++/* Local time minus UTC now, minutes. */
++int net_tz_minutes(void);
++const char *net_tz_name(void);
++void net_tz_next(void);
++bool net_boot_sync(void);
++void net_boot_sync_set(bool on);
++/* Join, set the clock, leave; blocks up to ms. For the start-up screen. */
++bool net_sync_blocking(uint32_t ms);
++
++/* ---------- the upload server (SURVEY) ---------- */
++const char *net_url(void);
++const char *net_token(void);
++void net_server_set(const char *url, const char *token); /* NULL = keep */
++/* Read /survey.conf (api_url=..., SURVEY_TOKEN=...) from the SD card into the
++ * settings and delete the file. Returns true when something was taken over. */
++bool net_import_conf(void);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..9069ec9
+index 0000000..7ca7283
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,118 @@
 +#pragma once
 +/* Plugins: specialised screens that run their own capture plan.
 + *
@@ -3950,9 +4722,10 @@ index 0000000..9069ec9
 + * targets go to tap(). The status bar keeps a BACK button, the plugin name and
 + * the frame rate; BOOT still pauses and takes screenshots. */
 +#include <stdbool.h>
++#include <stddef.h>
 +#include <stdint.h>
 +
-+#define FW_VERSION "0.7.0"
++#define FW_VERSION "0.8.0"
 +
 +#include "sdr_rx.h"
 +
@@ -4008,6 +4781,10 @@ index 0000000..9069ec9
 +void ui_message(const char *m);
 +bool ui_message_active(void);
 +void ui_exit_plugin(void);
++/* A short click on the speaker (does not block). */
++void ui_click(unsigned hz, unsigned ms);
++/* Silence, and the amplifier input held low again. */
++void ui_click_off(void);
 +/* waterfall colour scale, index 0..255 */
 +uint16_t ui_heat(int i);
 +uint16_t ui_rgb(uint8_t r, uint8_t g, uint8_t b);
@@ -4038,19 +4815,26 @@ index 0000000..9069ec9
 +extern const plugin_t plugin_radar;
 +extern const plugin_t plugin_wifi;
 +extern const plugin_t plugin_watch;
++extern const plugin_t plugin_survey;
++/* not in the TOOLS list: MENU -> WI-FI SETUP */
++extern const plugin_t plugin_setup;
 +/* USB "wifichan": the WI-FI CHANNELS statistics as CYD-WCH lines */
 +void wifi_chan_usb_dump(void);
 +/* USB "wifiwatch [mute <s>]": WI-FI WATCH state and events as CYD-WW lines;
 + * "mute" ignores the router's beacons for s seconds (tests the outage path) */
 +void wifi_watch_usb(const char *a1, const char *a2);
++/* The password of a network WI-FI WATCH joined (false: not known). */
++bool wifi_watch_password(const char *ssid, char *out, size_t n);
++/* USB "survey": state of the SURVEY tool as a CYD-SV line */
++void survey_usb(void);
 +/* USB "identcell <cell>": FPV VIDEO identifies that cell next (false: not scanning, bad name) */
 +bool fpv_ident_request(const char *cell, bool from_phone);
 diff --git a/main/cyd/cyd_sd.c b/main/cyd/cyd_sd.c
 new file mode 100644
-index 0000000..b9529eb
+index 0000000..f63a2e6
 --- /dev/null
 +++ b/main/cyd/cyd_sd.c
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,209 @@
 +/* SD card screenshots. The card sits on the display's SPI bus (CS 10); the
 + * FAT volume is mounted read/write at /sd on first use and never formatted.
 + * Pictures are written as uncompressed PNG: deflate "stored" blocks, so no
@@ -4082,6 +4866,11 @@ index 0000000..b9529eb
 +    if (card) return true;
 +    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
 +    host.slot = SPI2_HOST;
++    /* One sector for good: with Bluetooth and Wi-Fi up, the driver's own
++     * buffer per transfer may find no DMA memory (writes then fail). */
++    static void *sector;
++    if (!sector) sector = heap_caps_aligned_alloc(4, 512, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++    host.dma_aligned_buffer = sector;
 +    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
 +    slot.gpio_cs = CYD_SD_CS;
 +    slot.host_id = SPI2_HOST;
@@ -7706,12 +8495,2210 @@ index 0000000..e494252
 +    .state_save = radar_state_save,
 +    .state_load = radar_state_load,
 +};
+diff --git a/main/cyd/plug_setup.c b/main/cyd/plug_setup.c
+new file mode 100644
+index 0000000..7207456
+--- /dev/null
++++ b/main/cyd/plug_setup.c
+@@ -0,0 +1,391 @@
++/* WI-FI SETUP (MENU): the system's Wi-Fi network, the clock and time zone, and
++ * the server SURVEY uploads to (cyd_net.h keeps them). The connection itself
++ * lasts only while a screen that needs it is open: the SDR needs the radio. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include "esp_event.h"
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "esp_wifi.h"
++
++#include "cyd_kbd.h"
++#include "cyd_net.h"
++#include "cyd_plugin.h"
++#include "sv_core.h"
++
++#define MAXAP  40
++#define NPICK  24
++#define BTN_Y0 208
++#define ROW_Y0 42
++#define ROW_H  27
++
++enum { SCR_MAIN, SCR_SCAN, SCR_PICK, SCR_KEYS };
++enum { K_PASS, K_URL, K_TOKEN };
++enum { ID_BTN = 1, ID_ROW = 10, ID_KEY = 20 };
++
++typedef struct {
++    char ssid[33];
++    uint8_t ch, auth, b5;
++    int8_t rssi;
++} pick_t;
++
++typedef struct {
++    bool active;
++    int scr, what;
++    volatile bool scan_done;
++    int64_t scan_us;
++    wifi_ap_record_t *aps;
++    pick_t pick[NPICK];
++    int npick, top;
++    char ssid[33];
++    char edit[NET_URL_MAX];
++    int layer;
++    int64_t forget_us;
++} su_t;
++static su_t *st;
++static bool handler;
++
++static void on_scan_done(void *arg, esp_event_base_t base, int32_t id, void *data) {
++    (void)arg, (void)base, (void)id, (void)data;
++    if (st && st->active) st->scan_done = true;
++}
++
++static bool su_start(void) {
++    if (!st) st = heap_caps_calloc(1, sizeof(su_t), MALLOC_CAP_SPIRAM);
++    if (!st) return false;
++    if (!handler) {
++        esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done, NULL);
++        handler = true;
++    }
++    st->active = true;
++    st->scr = SCR_MAIN;
++    st->forget_us = 0;
++    net_radio_take();
++    if (net_import_conf()) ui_message("SERVER SETTINGS IMPORTED");
++    return true;
++}
++
++static void su_stop(void) {
++    if (st->scr == SCR_SCAN) esp_wifi_scan_stop();
++    st->active = false;
++    memset(st->edit, 0, sizeof(st->edit));
++    net_candidate_drop();
++    net_radio_give();
++}
++
++static void scan_begin(void) {
++    net_down();
++    esp_wifi_set_mode(WIFI_MODE_STA);
++    wifi_scan_config_t sc = {0};
++    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
++    sc.scan_time.active.min = 40;
++    sc.scan_time.active.max = 90;
++    sc.scan_time.passive = 110;
++    st->scan_done = false;
++    st->scan_us = esp_timer_get_time();
++    if (esp_wifi_scan_start(&sc, false) != ESP_OK) st->scan_done = true;
++    st->scr = SCR_SCAN;
++}
++
++static int cmp_pick(const void *a, const void *b) {
++    return ((const pick_t *)b)->rssi - ((const pick_t *)a)->rssi;
++}
++
++static void scan_finish(void) {
++    uint16_t n = MAXAP;
++    if (!st->aps) st->aps = heap_caps_calloc(MAXAP, sizeof(wifi_ap_record_t), MALLOC_CAP_SPIRAM);
++    if (!st->aps || esp_wifi_scan_get_ap_records(&n, st->aps) != ESP_OK) n = 0;
++    esp_wifi_clear_ap_list();
++    st->npick = 0;
++    for (int i = 0; i < n; i++) {
++        const wifi_ap_record_t *r = &st->aps[i];
++        if (!r->ssid[0]) continue;
++        int k;
++        for (k = 0; k < st->npick; k++)
++            if (!strcmp(st->pick[k].ssid, (const char *)r->ssid)) break;
++        if (k == st->npick) {
++            if (st->npick >= NPICK) continue;
++            st->npick++;
++            memset(&st->pick[k], 0, sizeof(pick_t));
++            snprintf(st->pick[k].ssid, sizeof(st->pick[k].ssid), "%s", (const char *)r->ssid);
++            st->pick[k].rssi = -128;
++            st->pick[k].auth = r->authmode;
++        }
++        pick_t *p = &st->pick[k];
++        p->b5 |= r->primary > 14 ? 2 : 1;
++        if (r->rssi > p->rssi) {
++            p->rssi = r->rssi;
++            p->ch = r->primary;
++        }
++    }
++    qsort(st->pick, st->npick, sizeof(st->pick[0]), cmp_pick);
++    st->top = 0;
++    st->scr = SCR_PICK;
++}
++
++static bool su_plan(plug_capture_t *c) {
++    (void)c;
++    net_poll();
++    if (st->scr == SCR_SCAN && (st->scan_done || esp_timer_get_time() - st->scan_us > 15000000)) scan_finish();
++    return false;
++}
++
++static void su_process(const uint32_t *w, const plug_capture_t *c, int64_t t) {
++    (void)w, (void)c, (void)t;
++}
++
++/* ---------- drawing ---------- */
++
++static void buttons(const char *const *l, int n, int on_mask) {
++    for (int i = 0; i < n; i++)
++        if (l[i]) ui_button(i * UI_W / n + 1, BTN_Y0 + 1, (i + 1) * UI_W / n - 1, UI_H, ID_BTN + i, (on_mask >> i) & 1, l[i]);
++}
++
++static void row(int i, const char *name, const char *value, uint16_t col) {
++    int y0 = ROW_Y0 + i * ROW_H;
++    char b[40];
++    ui_button(2, y0, UI_W - 3, y0 + ROW_H - 3, ID_ROW + i, false, NULL);
++    ui_text(8, y0 + 9, 1, ui_col.dim, name);
++    snprintf(b, sizeof(b), "%.35s", value);
++    ui_text(104, y0 + 9, 1, col, b);
++}
++
++static void build_main(void) {
++    char b[64];
++    ui_text(64, 15, 1, ui_col.accent, "WI-FI, CLOCK, SERVER");
++    uint16_t good = ui_rgb(40, 200, 90), warn = ui_rgb(240, 200, 40);
++    ui_text(4, 30, 1, ui_col.dim, "TAP A LINE TO CHANGE IT");
++    row(0, "NETWORK", net_have() ? net_ssid() : "CHOOSE...", net_have() ? ui_col.text : warn);
++    net_state_t s = net_poll();
++    uint16_t col = ui_col.text;
++    if (s == NET_UP) {
++        uint32_t ip = net_ip();
++        snprintf(b, sizeof(b), "CONNECTED  %u.%u.%u.%u", (unsigned)(ip & 255), (unsigned)(ip >> 8 & 255),
++                 (unsigned)(ip >> 16 & 255), (unsigned)(ip >> 24));
++        col = good;
++    } else if (s == NET_JOINING) {
++        snprintf(b, sizeof(b), "JOINING...");
++        col = warn;
++    } else if (s == NET_FAILED) {
++        snprintf(b, sizeof(b), "%s  (TAP: AGAIN)", net_fail_text());
++        col = ui_rgb(240, 80, 60);
++    } else {
++        snprintf(b, sizeof(b), "%s", net_have() ? "TAP TO TEST" : "-");
++    }
++    row(1, "CONNECTION", b, col);
++    int64_t t = 0;
++    time_t now = time(NULL);
++    if (now > 1700000000) {
++        struct tm tm;
++        localtime_r(&now, &tm);
++        int l = snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++                         tm.tm_hour, tm.tm_min, tm.tm_sec);
++        if (net_clock(&t, NULL))
++            snprintf(b + l, sizeof(b) - l, "  SET %u M AGO", (unsigned)((esp_timer_get_time() - t) / 60000000));
++        row(2, "CLOCK", b, net_clock(NULL, NULL) ? good : ui_col.text);
++    } else {
++        row(2, "CLOCK", "NOT SET (CONNECT TO SET IT)", ui_col.dim);
++    }
++    row(3, "TIME ZONE", net_tz_name(), ui_col.text);
++    row(4, "SET AT START", net_boot_sync() ? "ON: JOIN WI-FI AT POWER-ON" : "OFF", ui_col.text);
++    const char *u = net_url(), *tok = net_token();
++    size_t ul = strlen(u), tl = strlen(tok);
++    if (!ul) snprintf(b, sizeof(b), "SURVEY SERVER: NONE");
++    else snprintf(b, sizeof(b), "%s", ul > 31 ? u + ul - 31 : u);
++    /* the last row: server left, token right */
++    int y0 = ROW_Y0 + 5 * ROW_H;
++    ui_button(2, y0, 218, y0 + ROW_H - 3, ID_ROW + 5, false, NULL);
++    ui_text(8, y0 + 9, 1, ul ? ui_col.text : ui_col.dim, b);
++    ui_button(221, y0, UI_W - 3, y0 + ROW_H - 3, ID_ROW + 6, false, NULL);
++    if (tl >= 8) snprintf(b, sizeof(b), "TOKEN ..%s", tok + tl - 4);
++    else snprintf(b, sizeof(b), tl ? "TOKEN SET" : "NO TOKEN");
++    ui_text(227, y0 + 9, 1, tl ? ui_col.text : ui_col.dim, b);
++    const char *l[] = {"DONE", s == NET_UP || s == NET_JOINING ? "DISCONNECT" : "CONNECT", "FORGET"};
++    buttons(l, 3, 0);
++}
++
++static void build_scan(void) {
++    ui_text(64, 15, 1, ui_col.accent, "FINDING NETWORKS");
++    ui_text_center(UI_W / 2, 100, 2, ui_col.text, "LOOKING FOR");
++    ui_text_center(UI_W / 2, 122, 2, ui_col.text, "NETWORKS...");
++    static const char *const l[] = {"BACK", NULL, NULL, NULL};
++    buttons(l, 4, 0);
++}
++
++static void build_pick(void) {
++    char b[64];
++    ui_text(64, 15, 1, ui_col.accent, "CHOOSE A NETWORK");
++    snprintf(b, sizeof(b), "%d NETWORKS", st->npick);
++    ui_text(4, 29, 1, ui_col.dim, b);
++    for (int r = 0; r < 6 && st->top + r < st->npick; r++) {
++        const pick_t *p = &st->pick[st->top + r];
++        int y0 = 41 + r * 27;
++        ui_button(2, y0, UI_W - 3, y0 + 25, ID_ROW + r, !strcmp(p->ssid, net_ssid()), NULL);
++        ui_text(8, y0 + 4, 1, ui_col.text, p->ssid);
++        snprintf(b, sizeof(b), "%d DBM  %s  %s", p->rssi, p->b5 == 3 ? "2.4+5G" : p->b5 == 2 ? "5G" : "2.4G",
++                 sv_auth_name(p->auth));
++        ui_text(8, y0 + 15, 1, ui_col.dim, b);
++    }
++    if (!st->npick) ui_text_center(UI_W / 2, 110, 1, ui_col.dim, "NO NETWORKS HEARD");
++    static const char *const l[] = {"BACK", "RESCAN", "UP", "DOWN"};
++    buttons(l, 4, 0);
++}
++
++static void build_keys(void) {
++    char b[64];
++    static const char *const what[] = {"PASSWORD", "UPLOAD SERVER", "UPLOAD TOKEN"};
++    ui_text(64, 15, 1, ui_col.accent, what[st->what]);
++    if (st->what == K_PASS) snprintf(b, sizeof(b), "PASSWORD OF %.32s", st->ssid);
++    else if (st->what == K_URL) snprintf(b, sizeof(b), "LIKE http://192.168.0.10:8096");
++    else snprintf(b, sizeof(b), "OR PUT IT IN survey.conf ON THE CARD");
++    ui_text(4, 29, 1, ui_col.dim, b);
++    kbd_field(st->edit);
++    kbd_build(ID_KEY, st->layer);
++    const char *l[] = {"BACK", "CLEAR", st->what == K_PASS ? "JOIN" : "SAVE"};
++    buttons(l, 3, 4);
++}
++
++static void su_build(void) {
++    switch (st->scr) {
++    case SCR_MAIN: build_main(); break;
++    case SCR_SCAN: build_scan(); break;
++    case SCR_PICK: build_pick(); break;
++    default: build_keys(); break;
++    }
++}
++
++static void su_render_row(int y, uint16_t *r) {
++    uint16_t c = y >= BTN_Y0 ? ui_col.tool : ui_col.bg;
++    for (int x = 0; x < UI_W; x++) r[x] = c;
++}
++
++/* ---------- taps ---------- */
++
++static void edit(int what, const char *text) {
++    st->what = what;
++    snprintf(st->edit, sizeof(st->edit), "%s", text);
++    st->layer = 0;
++    st->scr = SCR_KEYS;
++}
++
++static void tap_main(int id) {
++    net_state_t s = net_poll();
++    int64_t now = esp_timer_get_time();
++    switch (id) {
++    case ID_ROW + 0: scan_begin(); break;
++    case ID_ROW + 1:
++        if (s != NET_UP && s != NET_JOINING && net_have()) net_up();
++        break;
++    case ID_ROW + 2:
++        if (s == NET_UP) net_sntp_start();
++        else if (s != NET_JOINING && net_have()) net_up();
++        break;
++    case ID_ROW + 3: net_tz_next(); break;
++    case ID_ROW + 4: net_boot_sync_set(!net_boot_sync()); break;
++    case ID_ROW + 5: edit(K_URL, net_url()[0] ? net_url() : "http://"); break;
++    case ID_ROW + 6: edit(K_TOKEN, ""); break; /* the stored one is never shown */
++    case ID_BTN + 0: ui_exit_plugin(); break;
++    case ID_BTN + 1:
++        if (s == NET_UP || s == NET_JOINING) net_down();
++        else if (net_have()) net_up();
++        else scan_begin();
++        break;
++    case ID_BTN + 2:
++        if (now - st->forget_us < 3000000) {
++            net_down();
++            net_forget();
++            st->forget_us = 0;
++            ui_message("WI-FI FORGOTTEN");
++        } else {
++            st->forget_us = now;
++            ui_message("TAP AGAIN TO FORGET");
++        }
++        break;
++    }
++}
++
++static void tap_keys(int id) {
++    if (id >= ID_KEY && id < ID_KEY + KBD_KEYS) {
++        kbd_key(id - ID_KEY, st->edit, st->what == K_PASS ? NET_PW_MAX : sizeof(st->edit), &st->layer);
++        return;
++    }
++    if (id == ID_BTN) {
++        st->scr = st->what == K_PASS ? SCR_PICK : SCR_MAIN;
++    } else if (id == ID_BTN + 1) {
++        st->edit[0] = 0;
++        return;
++    } else if (id == ID_BTN + 2) {
++        if (st->what == K_PASS) {
++            net_candidate(st->ssid, st->edit);
++            net_up();
++        } else if (st->what == K_URL) {
++            sv_url_t u;
++            const char *bad = st->edit[0] ? sv_url_parse(st->edit, &u) : NULL;
++            if (bad) {
++                ui_message(bad);
++                return;
++            }
++            net_server_set(st->edit, NULL);
++        } else if (st->edit[0]) { /* an empty field keeps the old token */
++            net_server_set(NULL, st->edit);
++        }
++        st->scr = SCR_MAIN;
++    } else {
++        return;
++    }
++    memset(st->edit, 0, sizeof(st->edit));
++}
++
++static void su_tap(int id, int x, int y) {
++    (void)x, (void)y;
++    switch (st->scr) {
++    case SCR_MAIN: tap_main(id); break;
++    case SCR_SCAN:
++        if (id == ID_BTN) {
++            esp_wifi_scan_stop();
++            st->scr = SCR_MAIN;
++        }
++        break;
++    case SCR_PICK:
++        if (id >= ID_ROW && id < ID_ROW + 6 && st->top + id - ID_ROW < st->npick) {
++            const pick_t *p = &st->pick[st->top + id - ID_ROW];
++            snprintf(st->ssid, sizeof(st->ssid), "%s", p->ssid);
++            if (p->auth == WIFI_AUTH_OPEN) {
++                net_candidate(p->ssid, "");
++                net_up();
++                st->scr = SCR_MAIN;
++            } else {
++                edit(K_PASS, "");
++                net_known_password(p->ssid, st->edit, NET_PW_MAX);
++            }
++        } else if (id == ID_BTN) {
++            st->scr = SCR_MAIN;
++        } else if (id == ID_BTN + 1) {
++            scan_begin();
++        } else if (id == ID_BTN + 2) {
++            st->top = st->top >= 6 ? st->top - 6 : 0;
++        } else if (id == ID_BTN + 3 && st->top + 6 < st->npick) {
++            st->top += 6;
++        }
++        break;
++    default: tap_keys(id); break;
++    }
++}
++
++const plugin_t plugin_setup = {
++    .name = "WI-FI SETUP",
++    .note = "SETTINGS",
++    .frame_us = 30000,
++    .start = su_start,
++    .stop = su_stop,
++    .plan = su_plan,
++    .process = su_process,
++    .build = su_build,
++    .render_row = su_render_row,
++    .tap = su_tap,
++    .no_link = true,
++};
+diff --git a/main/cyd/plug_survey.c b/main/cyd/plug_survey.c
+new file mode 100644
+index 0000000..6f44d09
+--- /dev/null
++++ b/main/cyd/plug_survey.c
+@@ -0,0 +1,1795 @@
++/* SURVEY: record which Wi-Fi access points and Bluetooth LE devices are around,
++ * and walk to one of them. The Lilka survey app (wifi-ble-scanner) on this
++ * board, with the 5 GHz band added; the session files are the same, so the same
++ * service takes them (docs/survey.md).
++ *
++ * Receive only: access points are found by passive scans (beacons, nothing is
++ * sent), Bluetooth devices by a passive scan. The board itself only advertises
++ * slowly so a phone can send it the time and its position.
++ *
++ * One round: a 120 ms dwell on every Wi-Fi channel of the chosen bands, then a
++ * Bluetooth window. Everything runs from the main loop in small steps, as the
++ * card shares the display's bus; only advertisements come from the NimBLE task
++ * and wait in a ring.
++ *
++ * Rows are kept in PSRAM and appended to the card every 3 s with the file
++ * closed in between, so a power cut costs a few seconds. The summary file,
++ * which marks a complete session, is written by STOP.
++ *
++ * FIND records nothing: the radio stays on the one target (its channel, all
++ * beacons; or a continuous Bluetooth scan). A recording waits meanwhile. */
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <dirent.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "esp_event.h"
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_mac.h"
++#include "esp_timer.h"
++#include "esp_wifi.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "lwip/netdb.h"
++#include "lwip/sockets.h"
++#include "nvs.h"
++
++#include "cyd_ble.h"
++#include "cyd_display.h"
++#include "cyd_net.h"
++#include "cyd_plugin.h"
++#include "cyd_sd.h"
++#include "sv_core.h"
++
++static const char *TAG = "survey";
++
++/* ---------- tuning ---------- */
++
++#define DWELL_MS      120     /* what one Wi-Fi row means; as on the Lilka */
++#define SCAN_LOST_US  2000000
++#define BLE_MS        3000
++#define TABLE_CAP     32768u  /* 2.6 MB of PSRAM, 28672 devices */
++#define RING          512
++#define SINK_BYTES    16384
++#define SINK_FLUSH    8192
++#define FLUSH_US      3000000
++#define STEP_US       25000   /* work per step of long jobs */
++#define NLIVE         128
++#define MAXAP         64
++#define SYNC_US       20000000 /* clock before a recording: give up */
++#define SYNC_OLD_US   600000000
++#define CLOCK_WAIT_US 8000000
++#define DIR_PATH      "/sd/scan"
++#define PLAUSIBLE     1700000000
++
++#define FIND_FLOOR   (-100)
++#define FIND_CEIL    (-30)
++#define FIND_TICK_US 100000
++#define FIND_TRACE   96
++#define FIND_RING    12 /* warmer / colder against this many samples ago */
++#define FIND_DB_X16  32 /* 2 dB */
++#define FIND_LOST_US 2500000
++
++enum { S_REC, S_WIFI, S_BLE, S_CHAN, S_FILES, S_FIND };
++enum { E_WIFI, E_BLE, E_FIND, E_SYNC, E_UPLOAD };
++enum { R_OFF, R_SYNC, R_ON, R_SUMMARY };
++enum { M_ALL, M_24, M_5, M_WIFI, M_BLE, NMODE };
++static const char *const mode_name[NMODE] = {"2.4+5G+BLE", "2.4G+BLE", "5G+BLE", "WI-FI ONLY", "BLE ONLY"};
++enum { K_WIFI, K_BLE, K_SYNC, K_GPS, NSINK };
++static const char *const sink_name[NSINK] = {"wifi", "ble", "sync", "gps"};
++/* what the service takes, in order */
++static const char *const up_kind[4] = {"wifi", "ble", "sync", "summary"};
++
++static const uint8_t ch5[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116,
++                              120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
++#define NCH24 13
++#define NCH5  (int)sizeof(ch5)
++#define NCH   (NCH24 + NCH5)
++
++/* ---------- data ---------- */
++
++typedef struct {
++    bool used;
++    uint8_t mac[6];
++    uint8_t ch, auth, addr_type;
++    int8_t rssi, rssi_max;
++    int16_t ema_x16;
++    int32_t company;
++    uint32_t hits;
++    int64_t first_us, last_us;
++    char label[SV_SSID_LEN];
++} live_t;
++
++typedef struct {
++    char path[40];
++    char *buf;
++    size_t fill;
++    uint32_t written, lost;
++} sink_t;
++
++typedef struct {
++    uint16_t no;
++    bool complete, sent;
++    int32_t bytes; /* -1 = not looked up yet */
++} file_t;
++#define NFILE 256
++
++enum { U_JOIN, U_CLOCK, U_NEXT, U_CONNECT, U_SEND, U_REPLY, U_DONE };
++
++typedef struct {
++    bool active;
++    int scr, back_scr, mode;
++    /* engine */
++    int eng;
++    int chan[NCH], nchan, chan_i;
++    bool scan_run;
++    volatile bool scan_done;
++    volatile int64_t done_us;
++    uint16_t dwell_ms[NCH]; /* how long the driver really took */
++    uint32_t round_ms;
++    int64_t round_us;
++    int64_t scan_us, retry_us, ble_until_us;
++    uint32_t sweeps, scan_errs, ble_errs;
++    int64_t ble_try_us;
++    wifi_ap_record_t *aps;
++    uint8_t chan_state[NCH]; /* 0 not tried, 1 listened, 2 refused */
++    uint8_t ap_n[NCH], ap_pend[NCH];
++    int8_t ap_max[NCH], ap_maxp[NCH];
++    /* advertisements, from the NimBLE task */
++    sv_ble_t *ring;
++    volatile uint32_t rh, rt, ring_lost;
++    /* lists */
++    live_t *live[2];
++    int16_t order[2][NLIVE];
++    int norder[2], top[2];
++    int64_t order_us;
++    sv_table_t tab;
++    uint32_t tab_want;
++    /* recording */
++    int rec;
++    uint16_t no;
++    int64_t rec_us, flush_us, stop_tap_us, sync_us;
++    sink_t sink[NSINK];
++    int sink_i;
++    uint32_t rows[NSINK];
++    char err[40];
++    uint32_t anchors;
++    bool have_phone;
++    ble_anchor_t phone; /* the last time a phone set, this boot */
++    uint32_t fixes;
++    int64_t ntp_logged; /* the clock setting already in the file */
++    uint32_t sum_i;
++    char *sum_buf;
++    bool card;
++    /* sessions recorded since power-on: their boot_micros are this clock's */
++    uint16_t mine[8];
++    int nmine;
++    /* find */
++    bool f_ble, f_sound, f_have, f_peak_ok;
++    uint8_t f_mac[6], f_ch;
++    char f_label[SV_SSID_LEN];
++    volatile int32_t f_sum;
++    volatile uint32_t f_n;
++    int32_t f_ema, f_peak;
++    int64_t f_tick, f_hit_us, f_click_us;
++    uint32_t f_hits;
++    int8_t trace[FIND_TRACE];
++    int tr_head, tr_n;
++    /* files */
++    file_t *file;
++    int nfile, file_top;
++    bool files_ok;
++    /* upload */
++    int up, up_file, up_kind, up_sock, up_todo, up_done_n;
++    bool up_all;
++    uint16_t up_no;
++    sv_url_t url;
++    int up_f;
++    uint32_t up_size, up_sent;
++    char *up_buf;
++    size_t up_len, up_off;
++    int64_t up_us;
++    char up_msg[48], up_res[48];
++    bool up_bad;
++} sv_t;
++
++static sv_t *st;
++static bool handler;
++
++static int64_t now_us(void) {
++    return esp_timer_get_time();
++}
++
++const char *sv_auth_name(uint8_t a) {
++    switch (a) {
++    case WIFI_AUTH_OPEN: return "OPEN";
++    case WIFI_AUTH_WEP: return "WEP";
++    case WIFI_AUTH_WPA_PSK: return "WPA";
++    case WIFI_AUTH_WPA2_PSK: return "WPA2";
++    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
++    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-ENT";
++    case WIFI_AUTH_WPA3_PSK: return "WPA3";
++    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
++    case WIFI_AUTH_DPP: return "DPP";
++    case WIFI_AUTH_WPA_ENTERPRISE: return "WPA-ENT";
++    case WIFI_AUTH_WAPI_PSK: return "WAPI";
++    case WIFI_AUTH_OWE: return "OWE";
++    case WIFI_AUTH_WPA3_ENTERPRISE:
++    case WIFI_AUTH_WPA3_ENT_192: return "WPA3-ENT";
++    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE: return "WPA2/3-ENT";
++    default: return "UNKNOWN";
++    }
++}
++
++static int chan_index(unsigned ch) {
++    if (ch >= 1 && ch <= NCH24) return (int)ch - 1;
++    for (int i = 0; i < NCH5; i++)
++        if (ch5[i] == ch) return NCH24 + i;
++    return -1;
++}
++
++static unsigned index_chan(int i) {
++    return i < NCH24 ? (unsigned)i + 1 : ch5[i - NCH24];
++}
++
++static bool has_ble(void) {
++    return st->mode != M_WIFI;
++}
++
++static void plan_channels(void) {
++    st->nchan = 0;
++    if (st->mode != M_5 && st->mode != M_BLE)
++        for (int i = 0; i < NCH24; i++) st->chan[st->nchan++] = i;
++    if (st->mode != M_24 && st->mode != M_BLE)
++        for (int i = NCH24; i < NCH; i++) st->chan[st->nchan++] = i;
++    st->chan_i = 0;
++    memset(st->ap_pend, 0, sizeof(st->ap_pend));
++    memset(st->ap_maxp, -128, sizeof(st->ap_maxp));
++    memset(st->ap_n, 0, sizeof(st->ap_n));
++    memset(st->ap_max, -128, sizeof(st->ap_max));
++    memset(st->chan_state, 0, sizeof(st->chan_state));
++}
++
++/* ---------- recording: files ---------- */
++
++static void rec_error(const char *what) {
++    if (!st->err[0]) ESP_LOGW(TAG, "%s (errno %d)", what, errno);
++    snprintf(st->err, sizeof(st->err), "%s", what);
++}
++
++/* Append a sink's rows to its file; the file is closed again (power cuts). */
++static bool sink_flush(sink_t *s) {
++    if (!s->fill) return true;
++    lcd_wait_idle();
++    int f = open(s->path, O_WRONLY | O_CREAT | O_APPEND, 0664);
++    if (f < 0) {
++        rec_error("CARD: CANNOT WRITE");
++        return false;
++    }
++    ssize_t n = write(f, s->buf, s->fill);
++    bool ok = close(f) == 0 && n == (ssize_t)s->fill;
++    if (n > 0) {
++        memmove(s->buf, s->buf + n, s->fill - (size_t)n);
++        s->fill -= (size_t)n;
++        s->written += (uint32_t)n;
++    }
++    if (!ok) rec_error("CARD: WRITE FAILED (FULL?)");
++    else st->err[0] = 0;
++    return ok;
++}
++
++static void sink_row(int k, const char *row, int len) {
++    sink_t *s = &st->sink[k];
++    if (len <= 0) return;
++    if (s->fill + (size_t)len > SINK_BYTES && (!sink_flush(s) || s->fill + (size_t)len > SINK_BYTES)) {
++        s->lost++;
++        return;
++    }
++    memcpy(s->buf + s->fill, row, (size_t)len);
++    s->fill += (size_t)len;
++    st->rows[k]++;
++}
++
++static void sink_header(int k, const char *h) {
++    sink_row(k, h, (int)strlen(h));
++    st->rows[k] = 0;
++}
++
++static void log_anchor(int64_t t_us, int64_t epoch_ms, int tz, const char *source) {
++    char b[SV_ROW_MAX];
++    sv_anchor_t a = {.t_us = t_us, .epoch_ms = epoch_ms, .tz_min = (int16_t)tz};
++    sink_row(K_SYNC, b, sv_row_sync(b, sizeof(b), &a, source));
++    sink_flush(&st->sink[K_SYNC]); /* few and precious */
++    st->anchors++;
++    ESP_LOGI(TAG, "time anchor from %s", source);
++}
++
++static void log_ntp(void) {
++    int64_t t, e;
++    if (net_clock(&t, &e) && t != st->ntp_logged) {
++        st->ntp_logged = t;
++        log_anchor(t, e, net_tz_minutes(), "wifi-ntp");
++    }
++}
++
++static bool next_number(void) {
++    nvs_handle_t h;
++    uint16_t n = 0;
++    lcd_wait_idle();
++    if (nvs_open("espsdr", NVS_READWRITE, &h) != ESP_OK) return false;
++    nvs_get_u16(h, "sv_no", &n);
++    char p[40];
++    struct stat sb;
++    /* a card from before a reset of the counter: never over an old session */
++    for (int i = 0; i < 9999; i++) {
++        n = n >= 9999 ? 1 : n + 1;
++        snprintf(p, sizeof(p), DIR_PATH "/%04u_wifi.csv", n);
++        if (stat(p, &sb)) break;
++    }
++    nvs_set_u16(h, "sv_no", n);
++    nvs_commit(h);
++    nvs_close(h);
++    st->no = n;
++    return true;
++}
++
++static void engine_scan(void);
++
++static void rec_open(void) {
++    st->err[0] = 0;
++    lcd_wait_idle();
++    if (!sd_card_ready()) {
++        ui_message("NO SD CARD");
++        st->rec = R_OFF;
++        return;
++    }
++    if (mkdir(DIR_PATH, 0775) && errno != EEXIST) {
++        ui_message("CARD: CANNOT WRITE");
++        st->rec = R_OFF;
++        return;
++    }
++    if (!next_number()) {
++        ui_message("NVS ERROR");
++        st->rec = R_OFF;
++        return;
++    }
++    sv_table_clear(&st->tab);
++    st->rt = st->rh; /* advertisements from before */
++    st->ring_lost = 0;
++    for (int k = 0; k < NSINK; k++) {
++        sink_t *s = &st->sink[k];
++        s->fill = s->written = s->lost = 0;
++        st->rows[k] = 0;
++        snprintf(s->path, sizeof(s->path), DIR_PATH "/%04u_%s.csv", st->no, sink_name[k]);
++    }
++    sink_header(K_WIFI, SV_HDR_WIFI);
++    sink_header(K_BLE, SV_HDR_BLE);
++    sink_header(K_SYNC, SV_HDR_SYNC);
++    /* the three files the service wants exist from the start; GPS when there is one */
++    for (int k = 0; k <= K_SYNC; k++)
++        if (!sink_flush(&st->sink[k])) {
++            ui_message(st->err);
++            st->rec = R_OFF;
++            return;
++        }
++    st->rec = R_ON;
++    st->rec_us = st->flush_us = now_us();
++    st->anchors = 0;
++    st->ntp_logged = 0;
++    st->files_ok = false;
++    uint32_t q;
++    ble_stats(&st->fixes, &q, &q, &q);
++    log_ntp();
++    if (st->have_phone) log_anchor(st->phone.t_us, st->phone.epoch_ms, st->phone.tz_min, "android-webble");
++    if (st->nmine < 8) st->mine[st->nmine++] = st->no;
++    else memmove(st->mine, st->mine + 1, 7 * sizeof(st->mine[0])), st->mine[7] = st->no;
++    if (st->eng == E_WIFI || st->eng == E_BLE) engine_scan();
++    ESP_LOGI(TAG, "session %04u started, heap %u, psram %u", st->no,
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
++}
++
++/* the summary, a slice at a time; false when done */
++static bool summary_step(void) {
++    int64_t t0 = now_us();
++    char path[40];
++    if (!st->sum_buf) {
++        st->sum_buf = heap_caps_malloc(SINK_FLUSH, MALLOC_CAP_SPIRAM);
++        if (!st->sum_buf) {
++            rec_error("NO MEMORY FOR THE SUMMARY");
++            st->rec = R_OFF;
++            return false;
++        }
++    }
++    /* .tmp until it is whole: only a complete summary marks the session as one */
++    snprintf(path, sizeof(path), DIR_PATH "/%04u_summary.tmp", st->no);
++    lcd_wait_idle();
++    int f = open(path, O_WRONLY | O_CREAT | (st->sum_i ? O_APPEND : O_TRUNC), 0664);
++    bool ok = f >= 0;
++    size_t n = 0;
++    if (!st->sum_i) n = (size_t)snprintf(st->sum_buf, SINK_FLUSH, "%s", SV_HDR_SUMMARY);
++    while (ok && st->sum_i < st->tab.cap) {
++        const sv_dev_t *d = st->tab.e ? &st->tab.e[st->sum_i] : NULL;
++        st->sum_i++;
++        if (d && d->used) n += (size_t)sv_row_summary(st->sum_buf + n, SINK_FLUSH - n, d);
++        if (n + SV_ROW_MAX > SINK_FLUSH) {
++            ok = write(f, st->sum_buf, n) == (ssize_t)n;
++            n = 0;
++            if (now_us() - t0 > STEP_US) break;
++        }
++    }
++    if (ok && n) ok = write(f, st->sum_buf, n) == (ssize_t)n;
++    if (f >= 0) ok = close(f) == 0 && ok;
++    if (!ok) {
++        rec_error("CARD: SUMMARY NOT WRITTEN");
++        ui_message(st->err);
++        st->rec = R_OFF;
++        return false;
++    }
++    if (st->sum_i < st->tab.cap) return true;
++    char to[40];
++    snprintf(to, sizeof(to), DIR_PATH "/%04u_summary.csv", st->no);
++    if (rename(path, to)) rec_error("CARD: SUMMARY NOT WRITTEN");
++    st->rec = R_OFF;
++    st->files_ok = false;
++    char m[28];
++    snprintf(m, sizeof(m), st->err[0] ? "%04u: CARD ERROR" : "SAVED SESSION %04u", st->no);
++    ui_message(m);
++    ESP_LOGI(TAG, "session %04u: %lu wifi rows, %lu ble rows, %lu APs, %lu BLE, %lu anchors, %lu ring lost", st->no,
++             (unsigned long)st->rows[K_WIFI], (unsigned long)st->rows[K_BLE], (unsigned long)st->tab.n[SV_WIFI],
++             (unsigned long)st->tab.n[SV_BLE], (unsigned long)st->anchors, (unsigned long)st->ring_lost);
++    return false;
++}
++
++static void rec_stop(void) {
++    /* no clock at all: the phone's position carries the time to a second */
++    uint32_t u = gps_utc_now();
++    if (!st->anchors && u) log_anchor(now_us(), (int64_t)u * 1000 + 500, net_tz_minutes(), "phone-fix");
++    for (int k = 0; k < NSINK; k++)
++        if (!sink_flush(&st->sink[k])) sink_flush(&st->sink[k]);
++    st->rec = R_SUMMARY;
++    st->sum_i = 0;
++}
++
++/* ---------- sightings ---------- */
++
++static live_t *live_get(int kind, const uint8_t *mac, int64_t t) {
++    live_t *l = st->live[kind], *victim = &l[0];
++    for (int i = 0; i < NLIVE; i++) {
++        if (l[i].used && !memcmp(l[i].mac, mac, 6)) return &l[i];
++        if (!victim->used) continue;
++        if (!l[i].used || l[i].last_us < victim->last_us) victim = &l[i];
++    }
++    memset(victim, 0, sizeof(*victim));
++    victim->used = true;
++    memcpy(victim->mac, mac, 6);
++    victim->first_us = t;
++    victim->rssi_max = -128;
++    victim->company = SV_NO_COMPANY;
++    return victim;
++}
++
++static void live_level(live_t *l, int8_t rssi, int64_t t) {
++    l->rssi = rssi;
++    if (rssi > l->rssi_max) l->rssi_max = rssi;
++    l->ema_x16 = l->hits ? (int16_t)(l->ema_x16 + (rssi * 16 - l->ema_x16) / 4) : (int16_t)(rssi * 16);
++    l->hits++;
++    l->last_us = t;
++}
++
++static void on_wifi(const wifi_ap_record_t *r, int64_t t) {
++    sv_wifi_t s = {.t_us = t, .ch = r->primary, .auth = (uint8_t)r->authmode, .rssi = r->rssi, .hidden = !r->ssid[0]};
++    memcpy(s.mac, r->bssid, 6);
++    snprintf(s.ssid, sizeof(s.ssid), "%s", (const char *)r->ssid);
++    live_t *l = live_get(SV_WIFI, s.mac, t);
++    l->ch = s.ch;
++    l->auth = s.auth;
++    if (s.ssid[0]) snprintf(l->label, sizeof(l->label), "%s", s.ssid);
++    live_level(l, s.rssi, t);
++    if (st->rec != R_SUMMARY) sv_table_wifi(&st->tab, &s); /* being written: frozen */
++    /* on its own channel, not the one it was overheard on */
++    int c = chan_index(s.ch);
++    if (c >= 0) {
++        if (st->ap_pend[c] < 255) st->ap_pend[c]++;
++        if (s.rssi > st->ap_maxp[c]) st->ap_maxp[c] = s.rssi;
++    }
++    if (st->rec == R_ON) {
++        char b[SV_ROW_MAX];
++        sink_row(K_WIFI, b, sv_row_wifi(b, sizeof(b), &s));
++    }
++}
++
++/* NimBLE task */
++static void adv_cb(const uint8_t *addr, uint8_t addr_type, uint8_t adv_type, int8_t rssi, const uint8_t *ad,
++                   uint8_t len) {
++    if (rssi == 127) return; /* not measured */
++    uint32_t h = st->rh, nx = (h + 1) % RING;
++    if (nx == st->rt) {
++        st->ring_lost++;
++        return;
++    }
++    sv_ble_t *s = &st->ring[h];
++    s->t_us = esp_timer_get_time();
++    memcpy(s->mac, addr, 6);
++    s->addr_type = addr_type;
++    s->adv_type = adv_type;
++    s->rssi = rssi;
++    sv_ad_parse(ad, len, s);
++    st->rh = nx;
++}
++
++static void ring_drain(void) {
++    char b[SV_ROW_MAX];
++    while (st->rt != st->rh) {
++        const sv_ble_t *s = &st->ring[st->rt];
++        if (st->eng == E_FIND) {
++            if (st->f_ble && !memcmp(s->mac, st->f_mac, 6)) {
++                st->f_sum += s->rssi;
++                st->f_n++;
++            }
++        } else {
++            live_t *l = live_get(SV_BLE, s->mac, s->t_us);
++            l->addr_type = s->addr_type;
++            if (s->company != SV_NO_COMPANY) l->company = s->company;
++            if (s->name[0]) snprintf(l->label, sizeof(l->label), "%s", s->name);
++            live_level(l, s->rssi, s->t_us);
++            if (st->rec != R_SUMMARY) sv_table_ble(&st->tab, s);
++            if (st->rec == R_ON) sink_row(K_BLE, b, sv_row_ble(b, sizeof(b), s));
++        }
++        st->rt = (st->rt + 1) % RING;
++    }
++}
++
++static void poll_phone(void) {
++    ble_anchor_t a;
++    while (ble_take_anchor(&a)) {
++        if (a.epoch_ms / 1000 < PLAUSIBLE) continue;
++        st->phone = a;
++        st->have_phone = true;
++        int64_t e = a.epoch_ms + (now_us() - a.t_us) / 1000;
++        struct timeval tv = {.tv_sec = (time_t)(e / 1000), .tv_usec = (suseconds_t)(e % 1000 * 1000)};
++        settimeofday(&tv, NULL);
++        if (st->rec == R_ON) log_anchor(a.t_us, a.epoch_ms, a.tz_min, "android-webble");
++        ui_message("TIME FROM THE PHONE");
++    }
++    uint32_t n, q;
++    ble_stats(&n, &q, &q, &q);
++    if (n == st->fixes) return;
++    st->fixes = n;
++    uint32_t u = gps_utc_now();
++    if (u > PLAUSIBLE && time(NULL) < PLAUSIBLE) {
++        struct timeval tv = {.tv_sec = (time_t)u, .tv_usec = 500000};
++        settimeofday(&tv, NULL);
++    }
++    gps_fix_t g;
++    if (st->rec != R_ON || !gps_get(&g) || !g.valid) return;
++    char b[128];
++    if (!st->rows[K_GPS] && !st->sink[K_GPS].written && !st->sink[K_GPS].fill) sink_header(K_GPS, SV_HDR_GPS);
++    int l = snprintf(b, sizeof(b), "%lld,%lu,%s%ld.%07ld,%s%ld.%07ld,%d,%u\n",
++                     (long long)(now_us() - (int64_t)g.age_ms * 1000), (unsigned long)u, g.lat_e7 < 0 ? "-" : "",
++                     labs((long)g.lat_e7) / 10000000, labs((long)g.lat_e7) % 10000000, g.lon_e7 < 0 ? "-" : "",
++                     labs((long)g.lon_e7) / 10000000, labs((long)g.lon_e7) % 10000000, g.alt_m,
++                     (unsigned)(g.hacc_dm == 0xffff ? 0 : (g.hacc_dm + 5) / 10));
++    sink_row(K_GPS, b, l < (int)sizeof(b) ? l : 0);
++}
++
++/* ---------- engine ---------- */
++
++static void on_scan_done(void *arg, esp_event_base_t base, int32_t id, void *data) {
++    (void)arg, (void)base, (void)id, (void)data;
++    if (!st || !st->active) return;
++    st->done_us = esp_timer_get_time();
++    st->scan_done = true;
++}
++
++static void scan_abort(void) {
++    if (!st->scan_run) return;
++    esp_wifi_scan_stop();
++    /* its "done" event must not be taken for the next scan's */
++    for (int i = 0; i < 20 && !st->scan_done; i++) vTaskDelay(pdMS_TO_TICKS(5));
++    esp_wifi_clear_ap_list();
++    st->scan_run = false;
++    st->scan_done = false;
++}
++
++/* Wi-Fi and Bluetooth are both quiet afterwards */
++static void engine_pause(void) {
++    scan_abort();
++    ble_scan_stop();
++    esp_wifi_set_promiscuous(false);
++    esp_wifi_set_promiscuous_rx_cb(NULL);
++}
++
++static void engine_scan(void) {
++    engine_pause();
++    esp_wifi_set_mode(WIFI_MODE_STA);
++    ring_drain();
++    st->eng = E_WIFI;
++    st->chan_i = 0;
++    memset(st->ap_pend, 0, sizeof(st->ap_pend));
++    memset(st->ap_maxp, -128, sizeof(st->ap_maxp));
++    st->retry_us = 0;
++    st->round_us = 0;
++}
++
++static void ble_retry(int64_t now);
++
++static void sweep_end(void) {
++    if (st->nchan) {
++        memcpy(st->ap_n, st->ap_pend, sizeof(st->ap_n));
++        memcpy(st->ap_max, st->ap_maxp, sizeof(st->ap_max));
++        memset(st->ap_pend, 0, sizeof(st->ap_pend));
++        memset(st->ap_maxp, -128, sizeof(st->ap_maxp));
++        st->sweeps++;
++        int64_t now = now_us();
++        st->round_ms = st->round_us ? (uint32_t)((now - st->round_us) / 1000) : 0;
++        st->round_us = now;
++    }
++    st->chan_i = 0;
++    if (has_ble()) {
++        st->eng = E_BLE;
++        st->ble_until_us = now_us() + BLE_MS * 1000;
++        st->ble_try_us = 0;
++        ble_retry(now_us());
++    }
++}
++
++static void wifi_step(int64_t now) {
++    if (st->scan_run) {
++        if (st->scan_done) {
++            uint16_t n = MAXAP;
++            if (esp_wifi_scan_get_ap_records(&n, st->aps) != ESP_OK) n = 0;
++            esp_wifi_clear_ap_list();
++            st->scan_run = false;
++            int c = st->chan[st->chan_i];
++            uint32_t ms = (uint32_t)((st->done_us - st->scan_us) / 1000);
++            st->dwell_ms[c] = (uint16_t)(ms > 65535 ? 65535 : ms);
++            /* a forbidden channel is "done" at once: that was no listening */
++            st->chan_state[c] = ms >= DWELL_MS * 3 / 4 ? 1 : 2;
++            for (int i = 0; i < n; i++) on_wifi(&st->aps[i], st->done_us);
++            st->chan_i++;
++        } else if (now - st->scan_us > SCAN_LOST_US) {
++            st->scan_errs++;
++            scan_abort();
++            st->chan_i++;
++        } else {
++            return;
++        }
++    }
++    if (now < st->retry_us) return;
++    while (st->chan_i < st->nchan) {
++        int c = st->chan[st->chan_i];
++        wifi_scan_config_t sc = {0};
++        sc.channel = (uint8_t)index_chan(c);
++        sc.show_hidden = true;
++        sc.scan_type = WIFI_SCAN_TYPE_PASSIVE;
++        sc.scan_time.passive = DWELL_MS;
++        st->scan_done = false;
++        int64_t t = now_us();
++        esp_err_t e = esp_wifi_scan_start(&sc, false);
++        if (e == ESP_OK) {
++            st->scan_run = true;
++            st->scan_us = t;
++            return;
++        }
++        if (e == ESP_ERR_WIFI_STATE) { /* still busy with something else */
++            st->retry_us = now + 100000;
++            if (++st->scan_errs % 50 == 0) ESP_LOGW(TAG, "wi-fi busy");
++            return;
++        }
++        st->chan_state[c] = 2; /* not allowed in this region */
++        st->chan_i++;
++    }
++    sweep_end();
++}
++
++/* A scan that did not start is tried again, not at every frame, and shown:
++ * rounds without Bluetooth must not look like quiet air. */
++static void ble_retry(int64_t now) {
++    if (ble_scanning() || now < st->ble_try_us) return;
++    st->ble_try_us = now + 500000;
++    if (!ble_scan_start(adv_cb)) st->ble_errs++;
++}
++
++static void ble_step(int64_t now) {
++    ble_retry(now); /* e.g. the host was not ready yet */
++    if (now < st->ble_until_us) return;
++    if (!st->nchan) { /* Bluetooth only: keep listening */
++        st->ble_until_us = now + BLE_MS * 1000;
++        return;
++    }
++    ble_scan_stop();
++    ring_drain();
++    st->eng = E_WIFI;
++    st->chan_i = 0;
++}
++
++/* ---------- find ---------- */
++
++/* Wi-Fi task */
++static void find_sniff(void *buf, wifi_promiscuous_pkt_type_t type) {
++    const wifi_promiscuous_pkt_t *p = buf;
++    if (type != WIFI_PKT_MGMT || p->rx_ctrl.sig_len < 28) return;
++    unsigned sub = p->payload[0] >> 4; /* beacons and probe responses */
++    if ((sub != 8 && sub != 5) || memcmp(p->payload + 16, st->f_mac, 6)) return;
++    st->f_sum += p->rx_ctrl.rssi;
++    st->f_n++;
++}
++
++static void find_clear(void) {
++    memset(st->trace, -128, sizeof(st->trace));
++    st->tr_head = st->tr_n = 0;
++    st->f_peak_ok = false;
++}
++
++static void find_begin(int kind, const live_t *l) {
++    engine_pause();
++    st->eng = E_FIND;
++    st->f_ble = kind == SV_BLE;
++    memcpy(st->f_mac, l->mac, 6);
++    st->f_ch = l->ch;
++    if (l->label[0]) snprintf(st->f_label, sizeof(st->f_label), "%s", l->label);
++    else snprintf(st->f_label, sizeof(st->f_label), "%s", st->f_ble ? "UNNAMED DEVICE" : "HIDDEN NETWORK");
++    st->f_have = false;
++    st->f_hits = 0;
++    st->f_sum = 0;
++    st->f_n = 0;
++    st->f_tick = st->f_hit_us = now_us();
++    find_clear();
++    if (st->scr != S_FIND) st->back_scr = st->scr;
++    st->scr = S_FIND;
++    if (st->f_ble) {
++        ble_scan_start(adv_cb);
++    } else {
++        esp_wifi_set_mode(WIFI_MODE_STA);
++        wifi_promiscuous_filter_t filt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT};
++        esp_wifi_set_promiscuous_filter(&filt);
++        esp_wifi_set_promiscuous_rx_cb(find_sniff);
++        esp_wifi_set_promiscuous(true);
++        esp_wifi_set_channel(st->f_ch, WIFI_SECOND_CHAN_NONE);
++    }
++}
++
++static int percent(int dbm_x16) {
++    int p = (dbm_x16 - FIND_FLOOR * 16) * 100 / ((FIND_CEIL - FIND_FLOOR) * 16);
++    return p < 0 ? 0 : p > 100 ? 100 : p;
++}
++
++static bool find_lost(int64_t now) {
++    return !st->f_have || now - st->f_hit_us > FIND_LOST_US;
++}
++
++static void find_step(int64_t now) {
++    if (st->f_ble) ble_retry(now);
++    if (now - st->f_tick >= FIND_TICK_US) {
++        st->f_tick = now;
++        static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
++        portENTER_CRITICAL(&mux);
++        int32_t sum = st->f_sum;
++        uint32_t n = st->f_n;
++        st->f_sum = 0;
++        st->f_n = 0;
++        portEXIT_CRITICAL(&mux);
++        if (n) {
++            int32_t r = sum * 16 / (int32_t)n;
++            st->f_ema = st->f_have ? st->f_ema + (r - st->f_ema) * 35 / 100 : r;
++            st->f_have = true;
++            st->f_hit_us = now;
++            st->f_hits += n;
++            if (!st->f_peak_ok || st->f_ema > st->f_peak) st->f_peak = st->f_ema, st->f_peak_ok = true;
++            st->trace[st->tr_head] = (int8_t)(st->f_ema / 16);
++            st->tr_head = (st->tr_head + 1) % FIND_TRACE;
++            if (st->tr_n < FIND_TRACE) st->tr_n++;
++        }
++    }
++    if (st->f_sound && !find_lost(now)) { /* the click rate carries the signal */
++        int p = percent(st->f_ema);
++        if (now - st->f_click_us >= (700 - 640 * p / 100) * 1000) {
++            st->f_click_us = now;
++            ui_click((unsigned)(900 + p * 8), 12);
++        }
++    }
++}
++
++static void find_end(void) {
++    ui_click_off();
++    st->scr = st->back_scr;
++    engine_scan();
++}
++
++/* ---------- files and upload ---------- */
++
++static int cmp_file(const void *a, const void *b) {
++    return ((const file_t *)b)->no - ((const file_t *)a)->no; /* newest first */
++}
++
++static void files_read(void) {
++    st->nfile = 0;
++    st->files_ok = true;
++    lcd_wait_idle();
++    st->card = sd_card_ready();
++    if (!st->card) return;
++    DIR *d = opendir(DIR_PATH);
++    if (!d) return;
++    struct dirent *e;
++    while ((e = readdir(d)) != NULL) {
++        unsigned no = 0;
++        char kind[12] = "";
++        int end = 0;
++        bool csv = sscanf(e->d_name, "%4u_%11[a-z].csv%n", &no, kind, &end) == 2 && end;
++        bool mark = !csv && sscanf(e->d_name, "%4u.uploaded%n", &no, &end) == 1 && end;
++        if ((!csv && !mark) || !no) continue;
++        int k;
++        for (k = 0; k < st->nfile; k++)
++            if (st->file[k].no == no) break;
++        if (k == st->nfile) {
++            if (st->nfile >= NFILE) continue;
++            st->file[st->nfile++] = (file_t){.no = (uint16_t)no, .bytes = -1};
++        }
++        if (mark) st->file[k].sent = true;
++        else if (!strcmp(kind, "summary")) st->file[k].complete = true;
++    }
++    closedir(d);
++    qsort(st->file, st->nfile, sizeof(st->file[0]), cmp_file);
++    if (st->file_top >= st->nfile) st->file_top = 0;
++}
++
++static int32_t file_bytes(unsigned no) {
++    char p[40];
++    struct stat sb;
++    int32_t n = 0;
++    lcd_wait_idle();
++    for (int k = 0; k < 4; k++) {
++        snprintf(p, sizeof(p), DIR_PATH "/%04u_%s.csv", no, up_kind[k]);
++        if (!stat(p, &sb)) n += (int32_t)sb.st_size;
++    }
++    return n;
++}
++
++static void up_close(void) {
++    if (st->up_sock >= 0) close(st->up_sock);
++    st->up_sock = -1;
++    if (st->up_f >= 0) close(st->up_f);
++    st->up_f = -1;
++}
++
++static void up_finish(const char *msg, bool bad) {
++    up_close();
++    net_down();
++    st->up_bad = bad;
++    snprintf(st->up_res, sizeof(st->up_res), "%s", msg);
++    ESP_LOGI(TAG, "upload: %s", msg);
++    files_read();
++    ble_session_open();
++    engine_scan();
++}
++
++static void up_fail(const char *msg) {
++    char b[48];
++    if (st->up >= U_NEXT && st->up_no) snprintf(b, sizeof(b), "%04u: %.40s", st->up_no, msg);
++    else snprintf(b, sizeof(b), "%s", msg);
++    up_finish(b, true);
++}
++
++/* up_no = 0: every complete session not sent yet, oldest first */
++static void upload_begin(unsigned no) {
++    if (st->rec != R_OFF) {
++        ui_message("STOP RECORDING FIRST");
++        return;
++    }
++    const char *bad = sv_url_parse(net_url(), &st->url);
++    if (!net_have()) bad = "SET UP WI-FI: MENU";
++    else if (bad) bad = "SET THE SERVER: MENU";
++    else if (!net_token()[0]) bad = "SET THE TOKEN: MENU";
++    if (bad) {
++        ui_message(bad);
++        st->up_bad = true;
++        snprintf(st->up_res, sizeof(st->up_res), "%s", bad);
++        return;
++    }
++    engine_pause();
++    ring_drain();
++    ble_session_close(); /* all the air time to Wi-Fi */
++    st->eng = E_UPLOAD;
++    st->up = U_JOIN;
++    st->up_all = no == 0;
++    st->up_no = (uint16_t)no;
++    st->up_done_n = 0;
++    st->up_res[0] = 0;
++    snprintf(st->up_msg, sizeof(st->up_msg), "JOINING %.30s", net_ssid());
++    net_up();
++}
++
++/* The clock was just set over Wi-Fi: the sessions recorded since power-on get
++ * it as one more anchor, after the walk (a long baseline fixes the drift). */
++static void late_anchors(void) {
++    int64_t t, e;
++    if (!net_clock(&t, &e)) return;
++    char b[SV_ROW_MAX], p[40];
++    sv_anchor_t a = {.t_us = t, .epoch_ms = e, .tz_min = (int16_t)net_tz_minutes()};
++    int n = sv_row_sync(b, sizeof(b), &a, "wifi-ntp");
++    for (int i = 0; i < st->nmine; i++) {
++        snprintf(p, sizeof(p), DIR_PATH "/%04u.uploaded", st->mine[i]);
++        struct stat sb;
++        lcd_wait_idle();
++        if (!stat(p, &sb)) continue;
++        snprintf(p, sizeof(p), DIR_PATH "/%04u_sync.csv", st->mine[i]);
++        if (stat(p, &sb)) continue;
++        int f = open(p, O_WRONLY | O_APPEND);
++        if (f < 0) continue;
++        if (write(f, b, (size_t)n) == n) ESP_LOGI(TAG, "session %04u: late time anchor", st->mine[i]);
++        close(f);
++    }
++    st->nmine = 0; /* once */
++}
++
++static bool up_pick(void) {
++    if (!st->up_all) {
++        bool first = !st->up_done_n;
++        for (int i = 0; first && i < st->nfile; i++)
++            if (st->file[i].no == st->up_no && st->file[i].complete) return true;
++        return false;
++    }
++    for (int i = st->nfile - 1; i >= 0; i--)
++        if (st->file[i].complete && !st->file[i].sent) {
++            st->up_no = st->file[i].no;
++            return true;
++        }
++    return false;
++}
++
++/* Open the socket and prepare the request of the current file (kind 4 = complete). */
++static bool up_request(void) {
++    char p[40];
++    uint8_t m[6];
++    st->up_size = st->up_sent = 0;
++    if (st->up_kind < 4) {
++        struct stat sb;
++        snprintf(p, sizeof(p), DIR_PATH "/%04u_%s.csv", st->up_no, up_kind[st->up_kind]);
++        lcd_wait_idle();
++        st->up_f = stat(p, &sb) ? -1 : open(p, O_RDONLY);
++        if (st->up_f < 0) {
++            up_fail("FILE MISSING ON THE CARD");
++            return false;
++        }
++        st->up_size = (uint32_t)sb.st_size;
++    }
++    struct addrinfo hint = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
++    char port[8];
++    snprintf(port, sizeof(port), "%u", st->url.port);
++    if (getaddrinfo(st->url.host, port, &hint, &ai) || !ai) {
++        up_fail("SERVER NAME NOT FOUND");
++        return false;
++    }
++    st->up_sock = socket(AF_INET, SOCK_STREAM, 0);
++    if (st->up_sock >= 0) fcntl(st->up_sock, F_SETFL, fcntl(st->up_sock, F_GETFL, 0) | O_NONBLOCK);
++    int rc = st->up_sock < 0 ? -1 : connect(st->up_sock, ai->ai_addr, ai->ai_addrlen);
++    freeaddrinfo(ai);
++    if (st->up_sock < 0 || (rc && errno != EINPROGRESS)) {
++        up_fail("CANNOT REACH THE SERVER");
++        return false;
++    }
++    esp_read_mac(m, ESP_MAC_WIFI_STA);
++    int l = snprintf(st->up_buf, SINK_FLUSH,
++                     "POST %s/api/v1/upload/%02X%02X%02X%02X%02X%02X/%u/%s HTTP/1.1\r\nHost: %s:%u\r\n"
++                     "Authorization: Bearer %s\r\nContent-Type: text/csv\r\nContent-Length: %lu\r\n"
++                     "Connection: close\r\n\r\n",
++                     st->url.path, m[0], m[1], m[2], m[3], m[4], m[5], st->up_no,
++                     st->up_kind < 4 ? up_kind[st->up_kind] : "complete", st->url.host, st->url.port, net_token(),
++                     (unsigned long)st->up_size);
++    if (l <= 0 || l >= SINK_FLUSH) {
++        up_fail("REQUEST TOO LONG");
++        return false;
++    }
++    st->up_len = (size_t)l;
++    st->up_off = 0;
++    st->up_us = now_us();
++    return true;
++}
++
++static void up_reply_done(void) {
++    st->up_buf[st->up_len] = 0;
++    int status = 0;
++    if (sscanf(st->up_buf, "HTTP/%*d.%*d %d", &status) != 1) status = 0;
++    up_close();
++    if (status == 401 || status == 403) {
++        up_fail("TOKEN REFUSED");
++        return;
++    }
++    if (status < 200 || status >= 300) {
++        char b[40];
++        const char *body = strstr(st->up_buf, "\r\n\r\n");
++        ESP_LOGW(TAG, "server: %d %.120s", status, body ? body + 4 : "");
++        snprintf(b, sizeof(b), status ? "SERVER SAID %d" : "NO ANSWER", status);
++        up_fail(b);
++        return;
++    }
++    if (++st->up_kind <= 4) {
++        if (up_request()) st->up = U_CONNECT;
++        return;
++    }
++    /* the marker last: without it a session is only sent twice, which the service ignores */
++    char p[40];
++    snprintf(p, sizeof(p), DIR_PATH "/%04u.uploaded", st->up_no);
++    lcd_wait_idle();
++    FILE *f = fopen(p, "w");
++    const char *body = strstr(st->up_buf, "\r\n\r\n");
++    if (f) {
++        fprintf(f, "%s\n", body ? body + 4 : "");
++        fclose(f);
++    }
++    for (int i = 0; i < st->nfile; i++)
++        if (st->file[i].no == st->up_no) st->file[i].sent = true;
++    st->up_done_n++;
++    if (!f) { /* it would be picked again for ever */
++        up_fail("SENT, BUT NOT MARKED ON THE CARD");
++        return;
++    }
++    st->up = U_NEXT;
++}
++
++static void upload_step(int64_t t0) {
++    net_state_t ns = net_poll();
++    if (st->up > U_JOIN && ns != NET_UP) {
++        up_fail("WI-FI LOST");
++        return;
++    }
++    switch (st->up) {
++    case U_JOIN:
++        if (ns == NET_FAILED) up_fail(net_fail_text());
++        if (ns == NET_UP) {
++            st->up = U_CLOCK;
++            st->up_us = t0;
++            st->sync_us = st->nmine ? t0 : 0;
++            snprintf(st->up_msg, sizeof(st->up_msg), "SETTING THE CLOCK");
++        }
++        return;
++    case U_CLOCK: {
++        int64_t t = 0;
++        bool fresh = net_clock(&t, NULL) && t >= st->up_us - 1000000;
++        if (st->nmine && !fresh && t0 - st->up_us < CLOCK_WAIT_US) return;
++        if (fresh) late_anchors();
++        files_read();
++        st->up = U_NEXT;
++        return;
++    }
++    case U_NEXT:
++        if (!up_pick()) {
++            char b[48];
++            if (st->up_done_n) snprintf(b, sizeof(b), "SENT %d SESSION%s", st->up_done_n, st->up_done_n == 1 ? "" : "S");
++            else snprintf(b, sizeof(b), "NOTHING TO SEND");
++            up_finish(b, false);
++            return;
++        }
++        st->up_kind = 0;
++        if (up_request()) st->up = U_CONNECT;
++        return;
++    case U_CONNECT: {
++        fd_set w;
++        struct timeval tv = {0, 10000};
++        FD_ZERO(&w);
++        FD_SET(st->up_sock, &w);
++        if (select(st->up_sock + 1, NULL, &w, NULL, &tv) > 0) {
++            int err = 0;
++            socklen_t l = sizeof(err);
++            getsockopt(st->up_sock, SOL_SOCKET, SO_ERROR, &err, &l);
++            if (err) up_fail("CANNOT REACH THE SERVER");
++            else st->up = U_SEND;
++        } else if (t0 - st->up_us > 10000000) {
++            up_fail("SERVER DOES NOT ANSWER");
++        }
++        return;
++    }
++    case U_SEND:
++        snprintf(st->up_msg, sizeof(st->up_msg), "%04u %s", st->up_no, st->up_kind < 4 ? up_kind[st->up_kind] : "finish");
++        while (now_us() - t0 < STEP_US * 2) {
++            if (st->up_off == st->up_len) {
++                if (st->up_sent >= st->up_size) {
++                    st->up = U_REPLY;
++                    st->up_len = 0;
++                    st->up_us = now_us();
++                    return;
++                }
++                uint32_t left = st->up_size - st->up_sent;
++                lcd_wait_idle();
++                ssize_t n = read(st->up_f, st->up_buf, left < 4096 ? left : 4096);
++                if (n <= 0) { /* the length is promised: a short file must not look whole */
++                    up_fail("CARD READ ERROR");
++                    return;
++                }
++                st->up_len = (size_t)n;
++                st->up_off = 0;
++                st->up_sent += (uint32_t)n;
++            }
++            ssize_t n = send(st->up_sock, st->up_buf + st->up_off, st->up_len - st->up_off, 0);
++            if (n > 0) {
++                st->up_off += (size_t)n;
++                st->up_us = now_us();
++            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++                if (now_us() - st->up_us > 15000000) {
++                    up_fail("SENDING STALLED");
++                    return;
++                }
++                vTaskDelay(1);
++            } else {
++                up_fail("CONNECTION DROPPED");
++                return;
++            }
++        }
++        return;
++    case U_REPLY: {
++        ssize_t n = recv(st->up_sock, st->up_buf + st->up_len, 1024 - st->up_len, 0);
++        if (n > 0) {
++            st->up_len += (size_t)n;
++            if (st->up_len >= 1024) up_reply_done();
++        } else if (n == 0) {
++            up_reply_done();
++        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
++            up_reply_done(); /* a reset after the reply is still a reply */
++        } else if (t0 - st->up_us > 60000000) { /* loading a big session takes the service a while */
++            up_fail("NO ANSWER");
++        }
++        return;
++    }
++    default: return;
++    }
++}
++
++/* ---------- plugin hooks ---------- */
++
++static bool sv_start(void) {
++    if (!st) {
++        st = heap_caps_calloc(1, sizeof(sv_t), MALLOC_CAP_SPIRAM);
++        if (!st) return false;
++        st->f_sound = true;
++        st->up_sock = st->up_f = -1;
++    }
++    bool ok = true;
++#define NEED(p, n) ok = ok && ((p) || ((p) = heap_caps_calloc(1, (n), MALLOC_CAP_SPIRAM)))
++    NEED(st->aps, MAXAP * sizeof(wifi_ap_record_t));
++    NEED(st->ring, RING * sizeof(sv_ble_t));
++    NEED(st->live[0], NLIVE * sizeof(live_t));
++    NEED(st->live[1], NLIVE * sizeof(live_t));
++    NEED(st->file, NFILE * sizeof(file_t));
++    NEED(st->up_buf, SINK_FLUSH + 1);
++    for (int k = 0; k < NSINK; k++) NEED(st->sink[k].buf, SINK_BYTES);
++#undef NEED
++    if (!ok) return false;
++    /* as large as fits: a drive sees 10000 devices, and a full table only
++     * shortens the summary */
++    for (uint32_t cap = TABLE_CAP; !st->tab.e && cap >= 2048; cap /= 2) {
++        st->tab.e = heap_caps_calloc(cap, sizeof(sv_dev_t), MALLOC_CAP_SPIRAM);
++        st->tab.cap = st->tab.e ? cap : 0;
++    }
++    sv_table_clear(&st->tab);
++    if (!handler) {
++        esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done, NULL);
++        handler = true;
++    }
++    esp_log_level_set(TAG, ESP_LOG_INFO);
++    st->active = true;
++    st->rec = R_OFF;
++    st->err[0] = st->up_res[0] = 0;
++    st->rh = st->rt = 0;
++    st->ring_lost = 0;
++    st->ble_errs = 0;
++    st->scan_run = false;
++    st->files_ok = false;
++    if (st->scr == S_FIND) st->scr = S_REC;
++    for (int k = 0; k < 2; k++) memset(st->live[k], 0, NLIVE * sizeof(live_t));
++    net_radio_take();
++    ble_session_open();
++    plan_channels();
++    engine_scan();
++    if (net_import_conf()) ui_message("SERVER SETTINGS IMPORTED");
++    st->card = sd_card_ready();
++    ESP_LOGI(TAG, "table %lu, dma %u (largest %u), psram %u", (unsigned long)st->tab.cap,
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
++    return true;
++}
++
++static void sv_stop(void) {
++    if (st->eng == E_UPLOAD) up_close();
++    engine_pause();
++    ring_drain();
++    ui_click_off();
++    if (st->rec == R_ON) rec_stop(); /* BACK while recording keeps the session */
++    while (st->rec == R_SUMMARY && summary_step()) vTaskDelay(1);
++    st->rec = R_OFF;
++    ble_session_close();
++    net_radio_give();
++    st->active = false;
++    /* the big blocks back; sv_t stays (settings, sessions of this boot) */
++    free(st->tab.e);
++    st->tab.e = NULL;
++    st->tab.cap = 0;
++}
++
++static void rec_start(void) {
++    if (st->eng == E_UPLOAD) {
++        ui_message("UPLOAD IN PROGRESS");
++        return;
++    }
++    if (!sd_card_ready()) {
++        ui_message("NO SD CARD");
++        return;
++    }
++    int64_t t = 0, now = now_us();
++    bool fresh = net_clock(&t, NULL) && now - t < SYNC_OLD_US;
++    if (net_have() && !fresh) { /* the time first: rows without a clock cannot be dated later */
++        engine_pause();
++        ble_session_close();
++        st->eng = E_SYNC;
++        st->rec = R_SYNC;
++        st->sync_us = now;
++        net_up();
++    } else {
++        rec_open();
++    }
++}
++
++static void sync_end(void) {
++    net_down();
++    ble_session_open();
++    engine_scan();
++    rec_open();
++}
++
++static bool sv_plan(plug_capture_t *c) {
++    (void)c;
++    int64_t now = now_us();
++    ring_drain();
++    if (st->eng != E_UPLOAD) {
++        ble_session_poll();
++        poll_phone();
++    }
++    switch (st->eng) {
++    case E_WIFI: wifi_step(now); break;
++    case E_BLE: ble_step(now); break;
++    case E_FIND: find_step(now); break;
++    case E_SYNC: {
++        int64_t t = 0;
++        net_state_t ns = net_poll();
++        bool fresh = net_clock(&t, NULL) && t >= st->sync_us;
++        if (fresh || ns == NET_FAILED || now - st->sync_us > SYNC_US) sync_end();
++        break;
++    }
++    case E_UPLOAD: upload_step(now); break;
++    }
++    if (st->rec == R_ON) {
++        log_ntp();
++        bool due = now - st->flush_us > FLUSH_US;
++        for (int k = 0; k < NSINK && !due; k++) due = st->sink[k].fill > SINK_FLUSH;
++        if (due) { /* one file per step */
++            sink_flush(&st->sink[st->sink_i]);
++            st->sink_i = (st->sink_i + 1) % NSINK;
++            if (!st->sink_i) st->flush_us = now;
++        }
++    } else if (st->rec == R_SUMMARY) {
++        summary_step();
++    }
++    return false;
++}
++
++static void sv_process(const uint32_t *w, const plug_capture_t *c, int64_t t) {
++    (void)w, (void)c, (void)t;
++}
++
++/* ---------- drawing ---------- */
++
++#define BTN_Y0  208
++#define ROW_Y0  42
++#define ROW_H   20
++#define NROW    7
++#define STRIP_Y 184
++
++enum {
++    ID_TAB = 1,   /* 1..5 */
++    ID_ROW = 10,  /* 10..16 */
++    ID_PREV = 20, ID_NEXT, ID_REC, ID_MODE, ID_UPALL, ID_CANCEL, ID_FBACK, ID_FRESET, ID_FSOUND, ID_RESCAN, ID_SKIP,
++};
++
++static uint16_t red(void) { return ui_rgb(240, 70, 60); }
++static uint16_t green(void) { return ui_rgb(40, 200, 90); }
++static uint16_t amber(void) { return ui_rgb(240, 200, 40); }
++
++/* what the 5x7 font has, the rest as '?' */
++static void ascii(char *b, size_t n, const char *s, size_t max) {
++    size_t k = 0;
++    for (; *s && k + 1 < n && k < max; s++) {
++        unsigned char c = (unsigned char)*s;
++        if ((c & 0xC0) == 0x80) continue; /* UTF-8 continuation */
++        b[k++] = c >= 0x20 && c < 0x7f ? (char)c : '?';
++    }
++    b[k] = 0;
++}
++
++static void tabs(void) {
++    static const char *const l[] = {"REC", "WIFI", "BLE", "CHAN", "CARD"};
++    for (int i = 0; i < 5; i++)
++        ui_button(i * 64 + 1, BTN_Y0 + 1, (i + 1) * 64 - 1, UI_H, ID_TAB + i, st->scr == i, l[i]);
++}
++
++static void fmt_hms(char *b, size_t n, int64_t us) {
++    unsigned s = (unsigned)(us / 1000000);
++    snprintf(b, n, "%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60);
++}
++
++/* the line under the tool's name, on every screen */
++static void header(void) {
++    char b[48], t[16];
++    if (st->rec == R_ON) {
++        fmt_hms(t, sizeof(t), now_us() - st->rec_us);
++        snprintf(b, sizeof(b), "REC %04u %s", st->no, t);
++        ui_text(64, 15, 1, red(), b);
++    } else {
++        ui_text(64, 15, 1, st->eng == E_UPLOAD ? ui_col.accent : ui_col.dim,
++                st->eng == E_UPLOAD     ? "UPLOADING"
++                : st->rec == R_SYNC     ? "SETTING THE CLOCK"
++                : st->rec == R_SUMMARY  ? "SAVING"
++                                        : "NOT RECORDING");
++    }
++}
++
++static void phase_text(char *b, size_t n) {
++    int c = st->chan_i < st->nchan ? st->chan[st->chan_i] : 0;
++    switch (st->eng) {
++    case E_WIFI: snprintf(b, n, "WI-FI CH %u", index_chan(c)); break;
++    case E_BLE: snprintf(b, n, "BLUETOOTH LE"); break;
++    case E_FIND: snprintf(b, n, "FINDING"); break;
++    case E_SYNC: snprintf(b, n, "CLOCK OVER WI-FI"); break;
++    default: snprintf(b, n, "UPLOAD"); break;
++    }
++}
++
++static void line(int i, const char *name, const char *val, uint16_t col) {
++    ui_text(6, 74 + i * 14, 1, ui_col.dim, name);
++    ui_text(60, 74 + i * 14, 1, col, val);
++}
++
++static void build_rec(void) {
++    char b[64], t[24];
++    if (st->rec == R_ON) {
++        fmt_hms(t, sizeof(t), now_us() - st->rec_us);
++        snprintf(b, sizeof(b), "SESSION %04u  %s", st->no, t);
++        ui_text(6, 34, 2, red(), b);
++    } else if (st->rec == R_SYNC) {
++        ui_text(6, 34, 2, amber(), "CLOCK FIRST...");
++        ui_text(6, 54, 1, ui_col.dim, "JOINING WI-FI TO SET THE CLOCK");
++    } else if (st->rec == R_SUMMARY) {
++        snprintf(b, sizeof(b), "SAVING %u%%", st->tab.cap ? (unsigned)(st->sum_i * 100ull / st->tab.cap) : 0);
++        ui_text(6, 34, 2, amber(), b);
++    } else {
++        ui_text(6, 34, 2, ui_col.text, "READY");
++        ui_text(6, 54, 1, ui_col.dim, "LISTENING, NOTHING IS SAVED YET");
++    }
++    if (st->err[0]) ui_text(6, 54, 1, red(), st->err);
++    else if (st->rec == R_ON && st->tab.dropped) ui_text(6, 54, 1, amber(), "DEVICE LIST FULL: SUMMARY SHORTENED");
++
++    bool rec = st->rec == R_ON;
++    if (rec) snprintf(b, sizeof(b), "%lu R / %lu AP", (unsigned long)st->rows[K_WIFI], (unsigned long)st->tab.n[SV_WIFI]);
++    else snprintf(b, sizeof(b), "%lu AP", (unsigned long)st->tab.n[SV_WIFI]);
++    line(0, "WI-FI", b, ui_col.text);
++    if (rec) snprintf(b, sizeof(b), "%lu R / %lu DEV", (unsigned long)st->rows[K_BLE], (unsigned long)st->tab.n[SV_BLE]);
++    else snprintf(b, sizeof(b), "%lu DEV", (unsigned long)st->tab.n[SV_BLE]);
++    if (st->ble_errs) snprintf(b + strlen(b), sizeof(b) - strlen(b), " (%lu ERR)", (unsigned long)st->ble_errs);
++    line(1, "BLE", b, st->ble_errs ? red() : ui_col.text);
++    phase_text(b, sizeof(b));
++    line(2, "NOW", b, ui_col.text);
++    snprintf(b, sizeof(b), "%lu%s", (unsigned long)st->sweeps, st->scan_errs ? " (SOME FAILED)" : "");
++    line(3, "ROUNDS", b, ui_col.text);
++    time_t now = time(NULL);
++    if (now > PLAUSIBLE) {
++        struct tm tm;
++        localtime_r(&now, &tm);
++        snprintf(b, sizeof(b), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
++        line(4, "CLOCK", b, net_clock(NULL, NULL) || st->have_phone ? green() : amber());
++    } else {
++        line(4, "CLOCK", "NOT SET", red());
++    }
++    if (rec) {
++        snprintf(b, sizeof(b), "%lu IN THE FILE", (unsigned long)st->anchors);
++        line(5, "TIME", b, st->anchors ? green() : red());
++    } else {
++        line(5, "TIME", net_have() ? "SET BY WI-FI AT START" : "SET UP WI-FI OR A PHONE", ui_col.dim);
++    }
++    ble_status_text(t, sizeof(t));
++    snprintf(b, sizeof(b), "%s%s", ble_connected() ? "CONNECTED, " : "", t);
++    if (rec && st->rows[K_GPS]) snprintf(b, sizeof(b), "%s, %lu POS", t, (unsigned long)st->rows[K_GPS]);
++    line(6, "PHONE", b, ble_connected() ? green() : ui_col.dim);
++    if (rec) {
++        uint32_t w = 0, lost = st->ring_lost;
++        for (int k = 0; k < NSINK; k++) w += st->sink[k].written, lost += st->sink[k].lost;
++        snprintf(b, sizeof(b), "%lu KB%s", (unsigned long)(w / 1024), lost ? ", SOME ROWS LOST" : "");
++        line(7, "CARD", b, lost ? amber() : ui_col.text);
++    } else {
++        line(7, "CARD", st->card ? "READY" : "NONE", st->card ? ui_col.text : red());
++    }
++    line(8, "LISTEN", mode_name[st->mode], ui_col.text);
++
++    if (st->rec == R_SYNC) ui_button(214, 72, 316, 130, ID_SKIP, false, "SKIP");
++    else if (st->rec != R_SUMMARY)
++        ui_button(214, 72, 316, 130, ID_REC, rec, rec ? now_us() - st->stop_tap_us < 3000000 ? "SURE?" : "STOP" : "START");
++    if (st->rec != R_SYNC) ui_button(214, 140, 316, 172, ID_MODE, false, "LISTEN TO");
++    tabs();
++}
++
++static int cmp_live(const void *a, const void *b, const live_t *l) {
++    return l[*(const int16_t *)b].ema_x16 - l[*(const int16_t *)a].ema_x16;
++}
++
++static const int64_t drop_us[2] = {60000000, 30000000}, dim_us[2] = {20000000, 8000000};
++
++static void order_lists(void) {
++    int64_t now = now_us();
++    if (now - st->order_us < 1000000) return; /* rows stay put under the finger */
++    st->order_us = now;
++    for (int k = 0; k < 2; k++) {
++        const live_t *l = st->live[k];
++        int n = 0;
++        for (int i = 0; i < NLIVE; i++) {
++            if (!l[i].used || now - l[i].last_us > drop_us[k]) continue;
++            int16_t v = (int16_t)i;
++            int j = n++;
++            for (; j > 0 && cmp_live(&st->order[k][j - 1], &v, l) > 0; j--) st->order[k][j] = st->order[k][j - 1];
++            st->order[k][j] = v;
++        }
++        st->norder[k] = n;
++        if (st->top[k] >= n) st->top[k] = n ? (n - 1) / NROW * NROW : 0;
++    }
++}
++
++static void live_name(int k, const live_t *l, char *b, size_t n, size_t max) {
++    if (l->label[0]) {
++        ascii(b, n, l->label, max);
++    } else if (k == SV_WIFI) {
++        snprintf(b, n, "(HIDDEN) ..%02X%02X", l->mac[4], l->mac[5]);
++    } else {
++        const char *co = sv_company_name(l->company);
++        if (co) snprintf(b, n, "%s ..%02X%02X", co, l->mac[4], l->mac[5]);
++        else if (l->company != SV_NO_COMPANY) snprintf(b, n, "ID %04X ..%02X%02X", (unsigned)l->company, l->mac[4], l->mac[5]);
++        else snprintf(b, n, "..%02X%02X%02X", l->mac[3], l->mac[4], l->mac[5]);
++    }
++}
++
++static void build_list(int k) {
++    char b[64];
++    int64_t now = now_us();
++    order_lists();
++    snprintf(b, sizeof(b), k == SV_WIFI ? "%d ACCESS POINTS NOW - TAP ONE TO FIND IT" : "%d BLE DEVICES NOW - TAP ONE TO FIND IT",
++             st->norder[k]);
++    ui_text(4, 30, 1, ui_col.dim, b);
++    for (int r = 0; r < NROW && st->top[k] + r < st->norder[k]; r++) {
++        const live_t *l = &st->live[k][st->order[k][st->top[k] + r]];
++        int y = ROW_Y0 + r * ROW_H;
++        uint16_t col = now - l->last_us > dim_us[k] ? ui_col.dim : ui_col.text;
++        ui_hit(0, y, UI_W, y + ROW_H, ID_ROW + r);
++        live_name(k, l, b, sizeof(b), 24);
++        ui_text(6, y + 6, 1, col, b);
++        if (k == SV_WIFI) snprintf(b, sizeof(b), "CH%u %s", l->ch, sv_auth_name(l->auth));
++        else snprintf(b, sizeof(b), "%s %lu", l->addr_type & 1 ? "RND" : "PUB", (unsigned long)l->hits);
++        ui_text(160, y + 6, 1, ui_col.dim, b);
++        int lv = l->ema_x16 / 16;
++        snprintf(b, sizeof(b), "%d", lv);
++        ui_text(264 - ui_text_width(b, 1), y + 6, 1, col, b);
++        int p = percent(l->ema_x16);
++        ui_rect(268, y + 5, 268 + 1 + p * 46 / 100, y + 14, now - l->last_us > dim_us[k] ? ui_col.grid : ui_heat(60 + p * 195 / 100),
++                false, 0);
++    }
++    if (!st->norder[k]) ui_text_center(UI_W / 2, 100, 1, ui_col.dim, "LISTENING...");
++    snprintf(b, sizeof(b), "%d-%d OF %d", st->norder[k] ? st->top[k] + 1 : 0,
++             st->top[k] + NROW < st->norder[k] ? st->top[k] + NROW : st->norder[k], st->norder[k]);
++    ui_text_center(UI_W / 2, STRIP_Y + 8, 1, ui_col.dim, b);
++    ui_button(2, STRIP_Y, 100, STRIP_Y + 22, ID_PREV, false, "UP");
++    ui_button(220, STRIP_Y, UI_W - 2, STRIP_Y + 22, ID_NEXT, false, "DOWN");
++    tabs();
++}
++
++static void build_chan(void) {
++    char b[32];
++    ui_text(4, 30, 1, ui_col.dim, "ACCESS POINTS PER CHANNEL, LAST ROUND");
++    for (int band = 0; band < 2; band++) {
++        int n = band ? NCH5 : NCH24, i0 = band ? NCH24 : 0, w = band ? 12 : 23, x0 = band ? 12 : 12;
++        int base = band ? 192 : 112, hmax = 44;
++        ui_text(4, base - hmax - 18, 1, ui_col.accent, band ? "5 GHZ" : "2.4 GHZ");
++        int max = 4;
++        for (int i = 0; i < n; i++)
++            if (st->ap_n[i0 + i] > max) max = st->ap_n[i0 + i];
++        for (int i = 0; i < n; i++) {
++            int c = i0 + i, x = x0 + i * w;
++            if (st->chan_state[c] != 1) { /* not listened to: hollow, never "quiet" */
++                ui_rect(x, base - 8, x + w - 2, base, ui_col.bg, true, ui_col.grid);
++            } else {
++                int h = st->ap_n[c] * hmax / max;
++                if (st->ap_n[c] && h < 3) h = 3;
++                ui_rect(x, base - (h ? h : 1), x + w - 2, base, h ? ui_heat(60 + percent(st->ap_max[c] * 16) * 195 / 100) : ui_col.grid,
++                        false, 0);
++            }
++            if (st->ap_n[c]) {
++                snprintf(b, sizeof(b), "%u", st->ap_n[c]);
++                ui_text_center(x + w / 2 - 1, base - st->ap_n[c] * hmax / max - 10, 1, ui_col.text, b);
++            }
++            if (!band || i % 4 == 0) {
++                snprintf(b, sizeof(b), "%u", index_chan(c));
++                ui_text_center(x + w / 2 - 1, base + 3, 1, ui_col.dim, b);
++            }
++        }
++    }
++    tabs();
++}
++
++static void fmt_size(char *b, size_t n, int32_t v) {
++    if (v < 0) b[0] = 0;
++    else if (v < 1024 * 1024) snprintf(b, n, "%ld KB", (long)(v + 1023) / 1024);
++    else snprintf(b, n, "%ld.%ld MB", (long)v / 1048576, (long)(v % 1048576) * 10 / 1048576);
++}
++
++static void build_files(void) {
++    char b[64], s[16];
++    if (st->eng == E_UPLOAD) {
++        ui_text(6, 60, 2, ui_col.accent, "UPLOADING");
++        ui_text(6, 88, 1, ui_col.text, st->up_msg);
++        if (st->up >= U_SEND && st->up_size) {
++            int p = (int)(st->up_sent * 100ull / st->up_size);
++            ui_rect(6, 104, 314, 120, ui_col.panel, true, ui_col.border);
++            ui_rect(8, 106, 8 + p * 304 / 100, 118, ui_col.accent, false, 0);
++        }
++        snprintf(b, sizeof(b), "%d SENT", st->up_done_n);
++        ui_text(6, 130, 1, ui_col.dim, b);
++        ui_button(110, STRIP_Y, 210, STRIP_Y + 22, ID_CANCEL, false, "CANCEL");
++        tabs();
++        return;
++    }
++    if (!st->files_ok) files_read();
++    int wait = 0;
++    for (int i = 0; i < st->nfile; i++) wait += st->file[i].complete && !st->file[i].sent;
++    if (!st->card) snprintf(b, sizeof(b), "NO SD CARD");
++    else snprintf(b, sizeof(b), "%d SESSIONS, %d TO SEND", st->nfile, wait);
++    ui_text(4, 30, 1, st->card ? ui_col.dim : red(), b);
++    if (st->up_res[0]) ui_text(UI_W - 4 - ui_text_width(st->up_res, 1), 30, 1, st->up_bad ? red() : green(), st->up_res);
++    bool looked = false;
++    for (int r = 0; r < NROW && st->file_top + r < st->nfile; r++) {
++        file_t *f = &st->file[st->file_top + r];
++        int y = ROW_Y0 + r * ROW_H;
++        bool cur = st->rec != R_OFF && f->no == st->no;
++        if (f->bytes < 0 && !cur && !looked) { /* one per frame: the card is slow */
++            f->bytes = file_bytes(f->no);
++            looked = true;
++        }
++        snprintf(b, sizeof(b), "%04u", f->no);
++        ui_text(8, y + 6, 1, ui_col.text, b);
++        fmt_size(s, sizeof(s), cur ? -1 : f->bytes);
++        ui_text(60, y + 6, 1, ui_col.dim, s);
++        const char *t = cur ? "RECORDING" : f->sent ? "SENT" : f->complete ? "TO SEND" : "CUT SHORT";
++        ui_text(130, y + 6, 1, cur ? red() : f->sent ? green() : f->complete ? ui_col.text : ui_col.dim, t);
++        if (f->complete && !cur) ui_button(226, y + 1, 314, y + ROW_H - 1, ID_ROW + r, false, f->sent ? "SEND AGAIN" : "SEND");
++    }
++    if (st->card && !st->nfile) ui_text_center(UI_W / 2, 100, 1, ui_col.dim, "NOTHING RECORDED YET");
++    ui_button(2, STRIP_Y, 78, STRIP_Y + 22, ID_PREV, false, "NEWER");
++    ui_button(82, STRIP_Y, 158, STRIP_Y + 22, ID_NEXT, false, "OLDER");
++    if (wait) ui_button(162, STRIP_Y, UI_W - 2, STRIP_Y + 22, ID_UPALL, true, "UPLOAD ALL");
++    tabs();
++}
++
++#define TR_X0 24
++#define TR_Y0 158
++#define TR_Y1 204
++
++static void build_find(void) {
++    char b[64];
++    int64_t now = now_us();
++    bool lost = find_lost(now);
++    ascii(b, sizeof(b), st->f_label, 32);
++    ui_text(4, 30, 1, ui_col.accent, b);
++    if (st->f_ble) snprintf(b, sizeof(b), "BLE");
++    else snprintf(b, sizeof(b), "CH %u", st->f_ch);
++    ui_text(UI_W - 4 - ui_text_width(b, 1), 30, 1, ui_col.dim, b);
++    snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X%s", st->f_mac[0], st->f_mac[1], st->f_mac[2], st->f_mac[3],
++             st->f_mac[4], st->f_mac[5], st->rec == R_ON ? "   RECORDING WAITS" : "");
++    ui_text(4, 42, 1, st->rec == R_ON ? amber() : ui_col.dim, b);
++    if (st->f_have) snprintf(b, sizeof(b), "%ld DBM", (long)(st->f_ema - 8) / 16);
++    else snprintf(b, sizeof(b), "-- DBM");
++    ui_text(6, 56, 4, lost ? ui_col.dim : ui_col.text, b);
++    if (st->f_peak_ok) snprintf(b, sizeof(b), "PEAK %ld", (long)(st->f_peak - 8) / 16);
++    else snprintf(b, sizeof(b), "PEAK --");
++    ui_text(UI_W - 4 - ui_text_width(b, 1), 58, 1, ui_col.dim, b);
++    snprintf(b, sizeof(b), "%lu HEARD", (unsigned long)st->f_hits);
++    ui_text(UI_W - 4 - ui_text_width(b, 1), 70, 1, ui_col.dim, b);
++    /* warmer / colder: against a second or two ago, as single readings jump 5 dB standing still */
++    const char *w = "STEADY";
++    uint16_t wc = amber();
++    int d = 0;
++    bool hd = st->tr_n > FIND_RING;
++    if (hd) {
++        int back = (st->tr_head + FIND_TRACE - 1 - FIND_RING) % FIND_TRACE;
++        d = st->f_ema - st->trace[back] * 16;
++    }
++    if (lost) w = "SEARCHING", wc = ui_col.dim;
++    else if (!hd) wc = ui_col.dim;
++    else if (d > FIND_DB_X16) w = "WARMER", wc = green();
++    else if (d < -FIND_DB_X16) w = "COLDER", wc = red();
++    int p = st->f_have ? percent(st->f_ema) : 0;
++    ui_rect(6, 92, 314, 120, ui_col.panel, true, ui_col.border);
++    if (p) ui_rect(8, 94, 8 + p * 304 / 100, 118, wc, false, 0);
++    if (st->f_peak_ok) {
++        int x = 8 + percent(st->f_peak) * 304 / 100;
++        ui_rect(x, 89, x + 2, 123, ui_col.peak, false, 0);
++    }
++    ui_text(6, 128, 3, wc, w);
++    if (hd && !lost) {
++        snprintf(b, sizeof(b), "%+d DB", d / 16);
++        ui_text(UI_W - 4 - ui_text_width(b, 2), 132, 2, ui_col.dim, b);
++    }
++    ui_text(2, TR_Y0, 1, ui_col.dim, "-30");
++    ui_text(2, TR_Y1 - 8, 1, ui_col.dim, "-99");
++    ui_button(1, BTN_Y0 + 1, 105, UI_H, ID_FBACK, false, "BACK");
++    ui_button(107, BTN_Y0 + 1, 212, UI_H, ID_FRESET, false, "RESET");
++    ui_button(214, BTN_Y0 + 1, UI_W - 1, UI_H, ID_FSOUND, st->f_sound, "SOUND");
++}
++
++static void sv_build(void) {
++    header();
++    switch (st->scr) {
++    case S_REC: build_rec(); break;
++    case S_WIFI: build_list(SV_WIFI); break;
++    case S_BLE: build_list(SV_BLE); break;
++    case S_CHAN: build_chan(); break;
++    case S_FILES: build_files(); break;
++    default: build_find(); break;
++    }
++}
++
++static void sv_render_row(int y, uint16_t *row) {
++    uint16_t c = y >= BTN_Y0 ? ui_col.tool : ui_col.bg;
++    for (int x = 0; x < UI_W; x++) row[x] = c;
++    if (st->scr == S_FIND && y >= TR_Y0 && y <= TR_Y1) { /* the last 96 readings, 3 px each */
++        for (int x = TR_X0; x < TR_X0 + FIND_TRACE * 3; x++) row[x] = ui_col.panel;
++        for (int i = 0; i < st->tr_n; i++) {
++            int s = st->trace[(st->tr_head + FIND_TRACE - st->tr_n + i) % FIND_TRACE];
++            if (s == -128) continue;
++            int top = TR_Y1 - percent(s * 16) * (TR_Y1 - TR_Y0) / 100;
++            if (y < top) continue;
++            int x = TR_X0 + (FIND_TRACE - st->tr_n + i) * 3;
++            uint16_t col = y < top + 2 ? ui_col.line : ui_col.fill;
++            row[x] = row[x + 1] = col;
++        }
++    }
++}
++
++/* ---------- taps ---------- */
++
++static void sv_tap(int id, int x, int y) {
++    (void)x, (void)y;
++    int64_t now = now_us();
++    if (st->scr == S_FIND) {
++        if (id == ID_FBACK) find_end();
++        else if (id == ID_FRESET) find_clear();
++        else if (id == ID_FSOUND) {
++            st->f_sound = !st->f_sound;
++            if (!st->f_sound) ui_click_off();
++        }
++        return;
++    }
++    if (id >= ID_TAB && id < ID_TAB + 5) {
++        st->scr = id - ID_TAB;
++        st->order_us = 0;
++        if (st->scr == S_FILES && st->eng != E_UPLOAD) st->files_ok = false;
++        return;
++    }
++    switch (id) {
++    case ID_REC:
++        if (st->rec == R_OFF) {
++            rec_start();
++        } else if (st->rec == R_ON) {
++            if (now - st->stop_tap_us < 3000000) {
++                st->stop_tap_us = 0;
++                rec_stop();
++            } else {
++                st->stop_tap_us = now;
++            }
++        }
++        return;
++    case ID_SKIP:
++        if (st->rec == R_SYNC) sync_end();
++        return;
++    case ID_MODE:
++        st->mode = (st->mode + 1) % NMODE;
++        plan_channels();
++        if (st->eng == E_WIFI || st->eng == E_BLE) engine_scan();
++        return;
++    case ID_UPALL: upload_begin(0); return;
++    case ID_CANCEL:
++        if (st->eng == E_UPLOAD) up_finish("CANCELLED", true);
++        return;
++    case ID_PREV:
++    case ID_NEXT: {
++        int *top = st->scr == S_FILES ? &st->file_top : &st->top[st->scr == S_BLE];
++        int n = st->scr == S_FILES ? st->nfile : st->norder[st->scr == S_BLE];
++        if (id == ID_PREV) *top = *top >= NROW ? *top - NROW : 0;
++        else if (*top + NROW < n) *top += NROW;
++        return;
++    }
++    default: break;
++    }
++    if (id >= ID_ROW && id < ID_ROW + NROW) {
++        int r = id - ID_ROW;
++        if (st->scr == S_FILES) {
++            if (st->file_top + r < st->nfile) upload_begin(st->file[st->file_top + r].no);
++        } else if (st->scr == S_WIFI || st->scr == S_BLE) {
++            int k = st->scr == S_BLE;
++            if (st->top[k] + r >= st->norder[k]) return;
++            if (st->eng == E_UPLOAD || st->eng == E_SYNC) ui_message("RADIO BUSY");
++            else find_begin(k, &st->live[k][st->order[k][st->top[k] + r]]);
++        }
++    }
++}
++
++static size_t sv_state_save(uint8_t *b, size_t n) {
++    if (n < 4) return 0;
++    b[0] = 1;
++    b[1] = (uint8_t)(st->scr == S_FIND ? st->back_scr : st->scr);
++    b[2] = (uint8_t)st->mode;
++    b[3] = st->f_sound;
++    return 4;
++}
++
++static void sv_state_load(const uint8_t *b, size_t n) {
++    if (n < 4 || b[0] != 1) return;
++    if (b[1] < S_FIND) st->scr = b[1];
++    if (b[2] < NMODE) st->mode = b[2];
++    st->f_sound = b[3] != 0;
++    plan_channels();
++    engine_scan();
++}
++
++/* USB "survey": counts only, no names or addresses */
++void survey_usb(void) {
++    if (!st || !st->active) {
++        printf("CYD-SV not running\n");
++        return;
++    }
++    char ph[24];
++    phase_text(ph, sizeof(ph));
++    printf("CYD-SV scr %d mode %d phase '%s' rec %d no %u rows %lu/%lu/%lu/%lu unique %lu/%lu dropped %lu ring_lost %lu "
++           "rounds %lu errs %lu/%lu anchors %lu card %d err '%s' find_hits %lu ema %ld live %d/%d up %d '%s' res '%s' conn %d "
++           "dma %u largest %u min %u psram %u\n",
++           st->scr, st->mode, ph, st->rec, st->no, (unsigned long)st->rows[0], (unsigned long)st->rows[1],
++           (unsigned long)st->rows[2], (unsigned long)st->rows[3], (unsigned long)st->tab.n[0],
++           (unsigned long)st->tab.n[1], (unsigned long)st->tab.dropped, (unsigned long)st->ring_lost,
++           (unsigned long)st->sweeps, (unsigned long)st->scan_errs, (unsigned long)st->ble_errs, (unsigned long)st->anchors, st->card, st->err,
++           (unsigned long)st->f_hits, (long)st->f_ema / 16, st->norder[0], st->norder[1], st->up, st->up_msg, st->up_res,
++           ble_connected(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
++           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
++    printf("CYD-SVC");
++    for (int i = 0; i < NCH; i++)
++        if (st->chan_state[i])
++            printf(" %u:%s%u/%ums", index_chan(i), st->chan_state[i] == 2 ? "x" : "", st->ap_n[i], st->dwell_ms[i]);
++    printf(" round %lu ms", (unsigned long)st->round_ms);
++    printf("\n");
++}
++
++const plugin_t plugin_survey = {
++    .name = "SURVEY",
++    .note = "LOG WI-FI + BLE",
++    .frame_us = 30000,
++    .start = sv_start,
++    .stop = sv_stop,
++    .plan = sv_plan,
++    .process = sv_process,
++    .build = sv_build,
++    .render_row = sv_render_row,
++    .tap = sv_tap,
++    .state_save = sv_state_save,
++    .state_load = sv_state_load,
++    .no_link = true,
++};
 diff --git a/main/cyd/plug_watch.c b/main/cyd/plug_watch.c
 new file mode 100644
-index 0000000..840d5b1
+index 0000000..7992b5b
 --- /dev/null
 +++ b/main/cyd/plug_watch.c
-@@ -0,0 +1,1811 @@
+@@ -0,0 +1,1774 @@
 +/* WI-FI WATCH: keep an eye on one Wi-Fi network and, when it drops, say why.
 + *
 + * Pick a network from a scan. The tool then sits on the router's channel and
@@ -7749,7 +10736,6 @@ index 0000000..840d5b1
 +#include "esp_heap_caps.h"
 +#include "esp_log.h"
 +#include "esp_netif.h"
-+#include "esp_sntp.h"
 +#include "esp_timer.h"
 +#include "esp_wifi.h"
 +#include "freertos/FreeRTOS.h"
@@ -7760,12 +10746,11 @@ index 0000000..840d5b1
 +#include "nvs.h"
 +
 +#include "cyd_ble.h"
++#include "cyd_kbd.h"
++#include "cyd_net.h"
 +#include "cyd_plugin.h"
 +
 +static const char *TAG = "ww";
-+
-+/* local time for the screen and the log (the board has no time zone setting) */
-+#define WW_TZ "PST8PDT,M3.2.0,M11.1.0"
 +
 +/* ---------- tuning ---------- */
 +
@@ -7939,7 +10924,6 @@ index 0000000..840d5b1
 +    char pw[65];
 +    int layer;
 +    /* link */
-+    esp_netif_t *netif;
 +    volatile bool sta_assoc, sta_ip;
 +    volatile uint8_t conn_ch;
 +    volatile uint16_t disc_reason;
@@ -7989,7 +10973,7 @@ index 0000000..840d5b1
 +static ww_t *st;
 +static air_t *air;
 +static ping_t *pg;
-+static bool handlers_done, sntp_done;
++static bool handlers_done;
 +static wifi_band_mode_t band_keep = WIFI_BAND_MODE_2G_ONLY;
 +static TaskHandle_t ping_h;
 +
@@ -8299,6 +11283,24 @@ index 0000000..840d5b1
 +    }
 +}
 +
++/* the password of a network this tool joined before (for WI-FI SETUP) */
++bool wifi_watch_password(const char *ssid, char *out, size_t n) {
++    saved_t *s = heap_caps_calloc(1, sizeof(saved_t), MALLOC_CAP_SPIRAM);
++    size_t len = sizeof(*s);
++    nvs_handle_t h;
++    bool ok = false;
++    if (!s) return false;
++    if (nvs_open("espsdr", NVS_READONLY, &h) == ESP_OK) {
++        ok = nvs_get_blob(h, "wwatch", s, &len) == ESP_OK && len == sizeof(*s) && s->magic == SAVED_MAGIC &&
++             !s->passive && !strcmp(s->ssid, ssid);
++        nvs_close(h);
++    }
++    if (ok) snprintf(out, n, "%s", s->pw);
++    memset(s, 0, sizeof(*s));
++    free(s);
++    return ok;
++}
++
 +static void saved_store(void) {
 +    nvs_handle_t h;
 +    st->net.magic = SAVED_MAGIC;
@@ -8400,10 +11402,7 @@ index 0000000..840d5b1
 +}
 +
 +static void connect_start(void) {
-+    if (!st->netif) {
-+        esp_netif_init();
-+        st->netif = esp_netif_create_default_wifi_sta();
-+    }
++    net_netif();
 +    /* a fresh STA start, so the network interface (created late) starts with it */
 +    esp_wifi_set_promiscuous(false);
 +    esp_wifi_set_mode(WIFI_MODE_NULL);
@@ -8425,14 +11424,6 @@ index 0000000..840d5b1
 +    esp_wifi_get_mac(WIFI_IF_STA, air->me);
 +    st->connect_us = now_us();
 +    esp_wifi_connect();
-+    if (!sntp_done) {
-+        setenv("TZ", WW_TZ, 1);
-+        tzset();
-+        esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-+        esp_sntp_setservername(0, "pool.ntp.org");
-+        esp_sntp_init();
-+        sntp_done = true;
-+    }
 +}
 +
 +static void stats_clear(void) {
@@ -8474,10 +11465,6 @@ index 0000000..840d5b1
 +        esp_wifi_get_mac(WIFI_IF_STA, air->me);
 +        promisc_on();
 +        esp_wifi_set_channel(st->ap_ch, WIFI_SECOND_CHAN_NONE);
-+        if (!sntp_done) {
-+            setenv("TZ", WW_TZ, 1);
-+            tzset();
-+        }
 +    }
 +    ESP_LOGI(TAG, "watching '%s' %02x:%02x:%02x:%02x:%02x:%02x ch %u, %s", st->net.ssid, st->net.bssid[0],
 +             st->net.bssid[1], st->net.bssid[2], st->net.bssid[3], st->net.bssid[4], st->net.bssid[5], st->ap_ch,
@@ -8743,6 +11730,7 @@ index 0000000..840d5b1
 +        if (st->sta_ip && !st->ever_up) {
 +            st->ever_up = true;
 +            saved_store(); /* the password works: keep it */
++            net_sntp_start();
 +            ESP_LOGI(TAG, "link up, network saved");
 +        }
 +    } else {
@@ -9072,38 +12060,13 @@ index 0000000..840d5b1
 +    buttons4(l, 4, 0);
 +}
 +
-+/* keyboard: 4 rows of 10; \x01 shift, \x02 symbols, \x03 delete, \x04 space */
-+static const char *const kb[3][4] = {
-+    {"1234567890", "qwertyuiop", "asdfghjkl\x03", "\x01zxcvbnm\x02\x04"},
-+    {"1234567890", "QWERTYUIOP", "ASDFGHJKL\x03", "\x01ZXCVBNM\x02\x04"},
-+    {"!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/\x03", "\x01?`~.,-_\x02\x04"},
-+};
-+#define KB_Y0 64
-+#define KB_H  36
-+
 +static void build_pass(void) {
 +    char b[72];
 +    ui_text(64, 15, 1, ui_col.accent, "PASSWORD");
 +    snprintf(b, sizeof(b), "PASSWORD OF %.28s", st->net.ssid);
 +    ui_text(4, 29, 1, ui_col.dim, b);
-+    ui_rect(2, 41, UI_W - 3, 59, ui_col.panel, true, ui_col.border);
-+    size_t l = strlen(st->pw);
-+    const char *show = l > 49 ? st->pw + l - 49 : st->pw;
-+    snprintf(b, sizeof(b), "%s_", show);
-+    ui_text(6, 47, 1, ui_col.text, b);
-+    for (int r = 0; r < 4; r++) {
-+        const char *row = kb[st->layer][r];
-+        for (int k = 0; k < 10; k++) {
-+            int x0 = k * 32, y0 = KB_Y0 + r * KB_H;
-+            char c = row[k], lab[4] = {c, 0};
-+            const char *label = lab;
-+            if (c == 1) label = st->layer == 2 ? "abc" : st->layer ? "abc" : "ABC";
-+            else if (c == 2) label = st->layer == 2 ? "abc" : "#+=";
-+            else if (c == 3) label = "DEL";
-+            else if (c == 4) label = "SPC";
-+            ui_button(x0 + 1, y0 + 1, x0 + 31, y0 + KB_H - 2, ID_KEY + r * 10 + k, false, label);
-+        }
-+    }
++    kbd_field(st->pw);
++    kbd_build(ID_KEY, st->layer);
 +    static const char *const lb[] = {"BACK", "LISTEN ONLY", "JOIN"};
 +    buttons4(lb, 3, 4);
 +}
@@ -9369,19 +12332,6 @@ index 0000000..840d5b1
 +    for (int x = 0; x < UI_W; x++) row[x] = bg;
 +}
 +
-+static void key_press(char c) {
-+    size_t l = strlen(st->pw);
-+    if (c == 1) st->layer = st->layer == 0 ? 1 : 0;
-+    else if (c == 2) st->layer = st->layer == 2 ? 0 : 2;
-+    else if (c == 3) {
-+        if (l) st->pw[l - 1] = 0;
-+    } else if (l < 64) {
-+        st->pw[l] = c == 4 ? ' ' : c;
-+        st->pw[l + 1] = 0;
-+        if (st->layer == 1) st->layer = 0; /* shift is for one letter */
-+    }
-+}
-+
 +static void ww_tap(int id, int x, int y) {
 +    (void)x, (void)y;
 +    int btn = id - ID_BTN;
@@ -9396,6 +12346,7 @@ index 0000000..840d5b1
 +            target_set(p->ssid, p->bssid, p->ch);
 +            if (!same) st->net.pw[0] = 0;
 +            snprintf(st->pw, sizeof(st->pw), "%s", st->net.pw);
++            if (!st->pw[0]) net_known_password(p->ssid, st->pw, sizeof(st->pw)); /* as in WI-FI SETUP */
 +            st->layer = 0;
 +            st->scr = SCR_PASS;
 +            if (p->auth == WIFI_AUTH_OPEN) {
@@ -9413,9 +12364,8 @@ index 0000000..840d5b1
 +        }
 +        break;
 +    case SCR_PASS:
-+        if (id >= ID_KEY && id < ID_KEY + 40) {
-+            int r = (id - ID_KEY) / 10, k = (id - ID_KEY) % 10;
-+            key_press(kb[st->layer][r][k]);
++        if (id >= ID_KEY && id < ID_KEY + KBD_KEYS) {
++            kbd_key(id - ID_KEY, st->pw, sizeof(st->pw), &st->layer);
 +        } else if (btn == 0) {
 +            st->scr = SCR_PICK;
 +        } else if (btn == 1 || btn == 2) {
@@ -11345,6 +14295,339 @@ index 0000000..c26a683
 +/* Provided by main/cyd/cyd_app.c */
 +void cyd_early_init(void);
 +void cyd_app_run(void);
+diff --git a/main/cyd/sv_core.c b/main/cyd/sv_core.c
+new file mode 100644
+index 0000000..be39e66
+--- /dev/null
++++ b/main/cyd/sv_core.c
+@@ -0,0 +1,223 @@
++/* Session files and device table of the SURVEY tool (sv_core.h). */
++#include "sv_core.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++const char SV_HDR_WIFI[] = "boot_micros,bssid,ssid,channel,rssi,auth,hidden\n";
++const char SV_HDR_BLE[] = "boot_micros,mac,addr_type,name,rssi,adv_type,company_id\n";
++const char SV_HDR_SYNC[] = "boot_micros,epoch_ms,tz_offset_min,source\n";
++const char SV_HDR_SUMMARY[] =
++    "kind,id,label,first_boot_micros,last_boot_micros,count,rssi_max,rssi_min,channel,addr_type,auth,company_id\n";
++/* only on the card: the service takes the four files above */
++const char SV_HDR_GPS[] = "boot_micros,utc,lat,lon,alt_m,acc_m\n";
++
++const char *sv_addr_name(uint8_t t) {
++    static const char *const n[] = {"public", "random", "rpa_public", "rpa_random"};
++    return t < 4 ? n[t] : "unknown";
++}
++
++const char *sv_adv_name(uint8_t t) {
++    static const char *const n[] = {"ADV_IND", "ADV_DIRECT_IND", "ADV_SCAN_IND", "ADV_NONCONN_IND", "SCAN_RSP"};
++    return t < 5 ? n[t] : "UNKNOWN";
++}
++
++const char *sv_company_name(int32_t c) {
++    static const struct {
++        uint16_t id;
++        const char *name;
++    } t[] = {
++        {0x0002, "INTEL"},   {0x0006, "MICROSOFT"}, {0x000D, "TI"},      {0x000F, "BROADCOM"}, {0x001D, "QUALCOMM"},
++        {0x004C, "APPLE"},   {0x0059, "NORDIC"},    {0x0075, "SAMSUNG"}, {0x0087, "GARMIN"},   {0x009E, "BOSE"},
++        {0x00C4, "LG"},      {0x00E0, "GOOGLE"},    {0x012D, "SONY"},    {0x0157, "HUAMI"},    {0x0171, "AMAZON"},
++        {0x01DA, "LOGITECH"}, {0x02E5, "ESPRESSIF"}, {0x038F, "XIAOMI"}, {0x067C, "TILE"},
++    };
++    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
++        if (t[i].id == c) return t[i].name;
++    return NULL;
++}
++
++void sv_ad_parse(const uint8_t *ad, unsigned len, sv_ble_t *s) {
++    s->company = SV_NO_COMPANY;
++    s->name[0] = 0;
++    bool full = false, have_mfg = false;
++    for (unsigned i = 0; i + 1 < len;) {
++        unsigned l = ad[i];
++        if (!l) break; /* early termination: padding follows */
++        if (i + 1 + l > len) break;
++        uint8_t type = ad[i + 1];
++        const uint8_t *v = ad + i + 2;
++        unsigned vl = l - 1;
++        if ((type == 0x09 || (type == 0x08 && !full)) && vl && !(type == 0x09 && full)) {
++            unsigned k = vl < SV_NAME_LEN - 1 ? vl : SV_NAME_LEN - 1;
++            memcpy(s->name, v, k);
++            s->name[k] = 0;
++            full = type == 0x09;
++        } else if (type == 0xFF && vl >= 2 && !have_mfg) {
++            s->company = v[0] | v[1] << 8;
++            have_mfg = true;
++        }
++        i += 1 + l;
++    }
++}
++
++/* RFC 4180 field: always quoted, quotes doubled, control characters dropped. */
++static void csv_text(char *out, size_t n, const char *v) {
++    size_t k = 0;
++    out[k++] = '"';
++    for (; *v && k + 4 < n; v++) {
++        if (*v == '"') {
++            out[k++] = '"';
++            out[k++] = '"';
++        } else if ((unsigned char)*v >= 0x20) {
++            out[k++] = *v;
++        }
++    }
++    out[k++] = '"';
++    out[k] = 0;
++}
++
++static void mac_text(char *b, const uint8_t *m) {
++    snprintf(b, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
++}
++
++static int fits(int l, size_t n) {
++    return l > 0 && (size_t)l < n ? l : 0;
++}
++
++int sv_row_wifi(char *b, size_t n, const sv_wifi_t *s) {
++    char mac[18], ssid[2 * SV_SSID_LEN + 6];
++    mac_text(mac, s->mac);
++    csv_text(ssid, sizeof(ssid), s->ssid);
++    return fits(snprintf(b, n, "%lld,%s,%s,%u,%d,%s,%u\n", (long long)s->t_us, mac, ssid, s->ch, s->rssi,
++                         sv_auth_name(s->auth), s->hidden ? 1u : 0u),
++                n);
++}
++
++static void company_text(char *b, size_t n, int32_t c) {
++    if (c == SV_NO_COMPANY) b[0] = 0;
++    else snprintf(b, n, "%04X", (unsigned)(c & 0xffff));
++}
++
++int sv_row_ble(char *b, size_t n, const sv_ble_t *s) {
++    char mac[18], name[2 * SV_NAME_LEN + 6], co[8];
++    mac_text(mac, s->mac);
++    csv_text(name, sizeof(name), s->name);
++    company_text(co, sizeof(co), s->company);
++    return fits(snprintf(b, n, "%lld,%s,%s,%s,%d,%s,%s\n", (long long)s->t_us, mac, sv_addr_name(s->addr_type), name,
++                         s->rssi, sv_adv_name(s->adv_type), co),
++                n);
++}
++
++int sv_row_sync(char *b, size_t n, const sv_anchor_t *a, const char *source) {
++    char src[40];
++    csv_text(src, sizeof(src), source);
++    return fits(snprintf(b, n, "%lld,%lld,%d,%s\n", (long long)a->t_us, (long long)a->epoch_ms, a->tz_min, src), n);
++}
++
++/* ---------- table ---------- */
++
++void sv_table_clear(sv_table_t *t) {
++    if (t->e) memset(t->e, 0, (size_t)t->cap * sizeof(sv_dev_t));
++    t->used = t->n[0] = t->n[1] = t->dropped = 0;
++}
++
++uint32_t sv_table_limit(const sv_table_t *t) {
++    return t->cap / 8 * 7; /* spare slots keep the probing short */
++}
++
++static sv_dev_t *claim(sv_table_t *t, uint8_t kind, const uint8_t *mac, int64_t t_us, int8_t rssi) {
++    if (!t->e || !t->cap) return NULL;
++    uint32_t h = (2166136261u ^ kind) * 16777619u; /* FNV-1a */
++    for (int i = 0; i < 6; i++) h = (h ^ mac[i]) * 16777619u;
++    uint32_t mask = t->cap - 1;
++    for (uint32_t p = 0; p < t->cap; p++) {
++        sv_dev_t *d = &t->e[(h + p) & mask];
++        if (d->used) {
++            if (d->kind == kind && !memcmp(d->mac, mac, 6)) goto found;
++            continue;
++        }
++        if (t->used >= sv_table_limit(t)) break;
++        d->used = 1;
++        d->kind = kind;
++        memcpy(d->mac, mac, 6);
++        d->first_us = t_us;
++        d->rssi_max = d->rssi_min = rssi;
++        d->company = SV_NO_COMPANY;
++        t->used++;
++        t->n[kind]++;
++    found:
++        d->last_us = t_us;
++        d->count++;
++        if (rssi > d->rssi_max) d->rssi_max = rssi;
++        if (rssi < d->rssi_min) d->rssi_min = rssi;
++        return d;
++    }
++    t->dropped++;
++    return NULL;
++}
++
++void sv_table_wifi(sv_table_t *t, const sv_wifi_t *s) {
++    sv_dev_t *d = claim(t, SV_WIFI, s->mac, s->t_us, s->rssi);
++    if (!d) return;
++    d->ch = s->ch;
++    d->auth = s->auth;
++    if (!d->label[0]) snprintf(d->label, sizeof(d->label), "%s", s->ssid); /* hidden ones may show it later */
++}
++
++void sv_table_ble(sv_table_t *t, const sv_ble_t *s) {
++    sv_dev_t *d = claim(t, SV_BLE, s->mac, s->t_us, s->rssi);
++    if (!d) return;
++    d->addr_type = s->addr_type;
++    if (s->company != SV_NO_COMPANY) d->company = s->company;
++    if (!d->label[0]) snprintf(d->label, sizeof(d->label), "%s", s->name);
++}
++
++int sv_row_summary(char *b, size_t n, const sv_dev_t *d) {
++    char mac[18], label[2 * SV_SSID_LEN + 6], co[8] = "", ch[8] = "";
++    bool w = d->kind == SV_WIFI;
++    mac_text(mac, d->mac);
++    csv_text(label, sizeof(label), d->label);
++    if (w) snprintf(ch, sizeof(ch), "%u", d->ch);
++    else company_text(co, sizeof(co), d->company);
++    return fits(snprintf(b, n, "%s,%s,%s,%lld,%lld,%lu,%d,%d,%s,%s,%s,%s\n", w ? "wifi" : "ble", mac, label,
++                         (long long)d->first_us, (long long)d->last_us, (unsigned long)d->count, d->rssi_max,
++                         d->rssi_min, ch, w ? "" : sv_addr_name(d->addr_type), w ? sv_auth_name(d->auth) : "", co),
++                n);
++}
++
++/* ---------- upload address ---------- */
++
++const char *sv_url_parse(const char *url, sv_url_t *u) {
++    memset(u, 0, sizeof(*u));
++    while (*url == ' ') url++;
++    if (!*url) return "NO UPLOAD SERVER SET";
++    if (!strncmp(url, "https://", 8)) return "HTTPS NOT SUPPORTED, USE HTTP://";
++    if (strncmp(url, "http://", 7)) return "SERVER MUST START WITH HTTP://";
++    url += 7;
++    size_t hl = strcspn(url, ":/ ");
++    if (!hl || hl >= sizeof(u->host)) return "BAD SERVER NAME";
++    memcpy(u->host, url, hl);
++    url += hl;
++    u->port = 80;
++    if (*url == ':') {
++        char *end;
++        long p = strtol(url + 1, &end, 10);
++        if (end == url + 1 || p < 1 || p > 65535) return "BAD SERVER PORT";
++        u->port = (uint16_t)p;
++        url = end;
++    }
++    size_t pl = strcspn(url, " ");
++    while (pl && url[pl - 1] == '/') pl--;
++    if (pl >= sizeof(u->path)) return "SERVER PATH TOO LONG";
++    memcpy(u->path, url, pl);
++    return NULL;
++}
++
++int sv_tz_minutes(int lday, int lhour, int lmin, int gday, int ghour, int gmin) {
++    int d = lday - gday; /* days of the year: wraps at the new year */
++    if (d > 1) d = -1;
++    if (d < -1) d = 1;
++    return d * 1440 + (lhour - ghour) * 60 + lmin - gmin;
++}
+diff --git a/main/cyd/sv_core.h b/main/cyd/sv_core.h
+new file mode 100644
+index 0000000..e2e1a6e
+--- /dev/null
++++ b/main/cyd/sv_core.h
+@@ -0,0 +1,98 @@
++#pragma once
++/* Portable part of the SURVEY tool: the session file format and the table of
++ * devices. No ESP-IDF calls, so it is tested on a PC (lab/sv_test.c).
++ *
++ * The CSV format is the one of the Lilka survey app (wifi-ble-scanner), read
++ * by the survey service, which checks the headers exactly: do not change a
++ * column here without changing service/survey/ingest.py. */
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define SV_SSID_LEN   33
++#define SV_NAME_LEN   29
++#define SV_NO_COMPANY (-1)
++#define SV_ROW_MAX    256 /* longest CSV row: all 32 SSID bytes quotes, doubled */
++
++typedef struct {
++    int64_t t_us; /* esp_timer time at the end of the channel dwell */
++    uint8_t mac[6];
++    uint8_t ch, auth, hidden;
++    int8_t rssi;
++    char ssid[SV_SSID_LEN];
++} sv_wifi_t;
++
++typedef struct {
++    int64_t t_us;
++    uint8_t mac[6];    /* printing order */
++    uint8_t addr_type; /* 0 public, 1 random, 2 rpa_public, 3 rpa_random */
++    uint8_t adv_type;  /* 0 ADV_IND .. 4 SCAN_RSP */
++    int8_t rssi;
++    int32_t company; /* SV_NO_COMPANY = no manufacturer data */
++    char name[SV_NAME_LEN];
++} sv_ble_t;
++
++typedef struct {
++    int64_t t_us;
++    int64_t epoch_ms;
++    int16_t tz_min;
++} sv_anchor_t;
++
++extern const char SV_HDR_WIFI[], SV_HDR_BLE[], SV_HDR_SYNC[], SV_HDR_SUMMARY[], SV_HDR_GPS[];
++
++/* Names as written to the files. sv_auth_name() is the board's (wifi_auth_mode_t). */
++const char *sv_auth_name(uint8_t auth);
++const char *sv_addr_name(uint8_t t);
++const char *sv_adv_name(uint8_t t);
++/* Company name for the screen, NULL when not in the short list. */
++const char *sv_company_name(int32_t c);
++
++/* Advertising data -> name and company id of s. */
++void sv_ad_parse(const uint8_t *ad, unsigned len, sv_ble_t *s);
++
++/* One CSV row with its newline; returns its length, 0 if it does not fit. */
++int sv_row_wifi(char *b, size_t n, const sv_wifi_t *s);
++int sv_row_ble(char *b, size_t n, const sv_ble_t *s);
++int sv_row_sync(char *b, size_t n, const sv_anchor_t *a, const char *source);
++
++/* ---------- every device of a session ---------- */
++
++enum { SV_WIFI, SV_BLE };
++typedef struct {
++    uint8_t used, kind;
++    uint8_t mac[6];
++    uint8_t ch, addr_type, auth;
++    int8_t rssi_max, rssi_min;
++    uint32_t count;
++    int32_t company;
++    int64_t first_us, last_us;
++    char label[SV_SSID_LEN];
++} sv_dev_t;
++
++typedef struct {
++    sv_dev_t *e;       /* cap entries, all zero at first (the caller allocates) */
++    uint32_t cap;      /* a power of two */
++    uint32_t used;
++    uint32_t n[2];     /* unique devices per kind */
++    uint32_t dropped;  /* sightings of devices that did not fit: the summary is incomplete */
++} sv_table_t;
++
++void sv_table_clear(sv_table_t *t);
++uint32_t sv_table_limit(const sv_table_t *t);
++void sv_table_wifi(sv_table_t *t, const sv_wifi_t *s);
++void sv_table_ble(sv_table_t *t, const sv_ble_t *s);
++/* Summary row of one entry. */
++int sv_row_summary(char *b, size_t n, const sv_dev_t *d);
++
++/* ---------- upload address ---------- */
++
++typedef struct {
++    char host[64];
++    char path[64]; /* without the last '/', may be empty */
++    uint16_t port;
++} sv_url_t;
++/* NULL when fine, else why not (for the screen). */
++const char *sv_url_parse(const char *url, sv_url_t *u);
++
++/* Minutes east of UTC from the same instant as local and as UTC broken-down time. */
++int sv_tz_minutes(int lday, int lhour, int lmin, int gday, int ghour, int gmin);
 diff --git a/main/families/c5_c6_c61/receiver.c b/main/families/c5_c6_c61/receiver.c
 index 7d380c3..7ef442c 100644
 --- a/main/families/c5_c6_c61/receiver.c
@@ -11549,10 +14832,10 @@ index 599c408..c0b8422 100644
 +log,      data, 0x40,    0x410000, 2M,
 diff --git a/sdkconfig.defaults.cyd b/sdkconfig.defaults.cyd
 new file mode 100644
-index 0000000..f24061d
+index 0000000..1036eae
 --- /dev/null
 +++ b/sdkconfig.defaults.cyd
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,50 @@
 +# RockBase NM-CYD-C5 standalone viewer. Load after sdkconfig.defaults.esp32c5:
 +#   -DSDKCONFIG_DEFAULTS="sdkconfig.defaults.esp32c5;sdkconfig.defaults.cyd" -DESP_SDR_CYD=ON
 +#
@@ -11575,12 +14858,13 @@ index 0000000..f24061d
 +CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 +
 +# Phone link (docs/ble-gps-protocol.md): NimBLE GATT peripheral, one connection.
++# SURVEY also scans (observer).
 +# Internal RAM ends 0x40820000 (RF dump bank), so the host allocates from PSRAM
 +# and the controller runs from flash.
 +CONFIG_BT_ENABLED=y
 +CONFIG_BT_NIMBLE_ENABLED=y
 +CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
-+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
++CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 +CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 +CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 +CONFIG_BT_NIMBLE_GATT_CLIENT=n
@@ -11593,3 +14877,12 @@ index 0000000..f24061d
 +# Library mallocs over 512 bytes go to PSRAM: the BLE controller takes its
 +# message buffers from the little internal heap the RF dump bank leaves.
 +CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
++
++# Ask the time server at once instead of after a random delay of up to 5 s.
++CONFIG_LWIP_SNTP_STARTUP_DELAY=n
++
++# Little internal RAM is DMA capable (the RF dump bank takes 128 KB): Wi-Fi and
++# the IP stack use PSRAM where they can, fewer receive buffers, no access point.
++CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
++CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
++CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n

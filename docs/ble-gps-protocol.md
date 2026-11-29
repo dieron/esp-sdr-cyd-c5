@@ -32,6 +32,12 @@ short **link windows**:
   **4 s** in all; then the board disconnects and the SDR resumes.
 * Outside windows the board neither advertises nor accepts connections.
 
+While **SURVEY** is open the SDR is off and the link is different: the board
+advertises all the time (every 160-200 ms; the scan response also carries the
+set-time service of the Lilka survey app, `f7a3c2d0-1b4e-4c9a-9d61-2e8f5a0b7c31`)
+and keeps a connection until the tool closes. The phone just goes on writing a
+FIX every 5 s.
+
 So the phone must:
 
 * connect fast: keep a pending direct connection to the remembered board

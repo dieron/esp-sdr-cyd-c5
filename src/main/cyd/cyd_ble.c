@@ -34,6 +34,12 @@ static const ble_uuid128_t uuid_cmd = UUID_C5D7(0x0003);
 static const ble_uuid128_t uuid_hit = UUID_C5D7(0x0004);
 static const ble_uuid128_t uuid_info = UUID_C5D7(0x0005);
 static const ble_uuid128_t uuid_req = UUID_C5D7(0x0006);
+/* Time from a phone's browser, as the Lilka survey app takes it:
+ * service f7a3c2d0-1b4e-4c9a-9d61-2e8f5a0b7c31, characteristic ...d1... */
+#define UUID_F7A3(x)                                                                                           \
+    BLE_UUID128_INIT(0x31, 0x7c, 0x0b, 0x5a, 0x8f, 0x2e, 0x61, 0x9d, 0x9a, 0x4c, 0x4e, 0x1b, (x), 0xc2, 0xa3, 0xf7)
+static const ble_uuid128_t uuid_time_svc = UUID_F7A3(0xd0);
+static const ble_uuid128_t uuid_time_set = UUID_F7A3(0xd1);
 
 #define HITQ 64
 #define HIT_LEN 32
@@ -88,6 +94,12 @@ static uint32_t win_adv_ms = 1500; /* close if the phone has not connected by th
 static uint32_t win_max_ms = 4000;
 #define WIN_LINGER_MS 150
 static volatile bool win_open;
+static volatile bool session; /* ble_session_open() */
+/* set-time writes waiting for the app task (under lock) */
+static ble_anchor_t anchor_q[4];
+static uint8_t anchor_n;
+static volatile ble_adv_cb_t scan_cb;
+static volatile bool scanning;
 static uint32_t win_t0, win_fix0, win_conn0, win_done_ms, last_win_end;
 static bool phone_seen;
 static unsigned misses;
@@ -142,6 +154,19 @@ static int access_cb(uint16_t ch, uint16_t ah, struct ble_gatt_access_ctxt *ctxt
         portEXIT_CRITICAL(&lock);
         return 0;
     }
+    if (which == 7 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        ble_anchor_t a = {.t_us = esp_timer_get_time()};
+        uint8_t b[10];
+        uint16_t len = 0;
+        ble_hs_mbuf_to_flat(ctxt->om, b, sizeof(b), &len);
+        if (len < 8) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        a.epoch_ms = (int64_t)((uint64_t)get32(b + 4) << 32 | get32(b));
+        a.tz_min = len >= 10 ? (int16_t)get16(b + 8) : 0;
+        portENTER_CRITICAL(&lock);
+        if (session && anchor_n < 4) anchor_q[anchor_n++] = a;
+        portEXIT_CRITICAL(&lock);
+        return 0;
+    }
     if (which == 5 && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         char s[40];
         int n = snprintf(s, sizeof(s), "ESP-SDR-C5 %s proto 1", FW_VERSION);
@@ -164,6 +189,17 @@ static const struct ble_gatt_svc_def svcs[] = {
                  .val_handle = &h_hit},
                 {.uuid = &uuid_info.u, .access_cb = access_cb, .arg = (void *)5, .flags = BLE_GATT_CHR_F_READ},
                 {.uuid = &uuid_req.u, .access_cb = access_cb, .arg = (void *)6, .flags = BLE_GATT_CHR_F_WRITE},
+                {0},
+            },
+    },
+    /* last, so the handles above stay as phones know them */
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &uuid_time_svc.u,
+        .characteristics =
+            (struct ble_gatt_chr_def[]){
+                {.uuid = &uuid_time_set.u, .access_cb = access_cb, .arg = (void *)7,
+                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
                 {0},
             },
     },
@@ -288,10 +324,21 @@ static void advertise(void) {
     r.name = (uint8_t *)dev_name;
     r.name_len = strlen(dev_name);
     r.name_is_complete = 1;
+    if (session) { /* 31 bytes: the second service and a short name */
+        r.uuids128 = (ble_uuid128_t *)&uuid_time_svc;
+        r.num_uuids128 = 1;
+        r.uuids128_is_complete = 1;
+        r.name_len = 7; /* "ESP-SDR" */
+        r.name_is_complete = 0;
+    }
     ble_gap_adv_rsp_set_fields(&r);
     /* 30-40 ms: the window is short, the phone must see it at once */
     struct ble_gap_adv_params p = {.conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN,
                                    .itvl_min = 48, .itvl_max = 64};
+    if (session) { /* no hurry: 160-200 ms, as little air time as possible */
+        p.itvl_min = 256;
+        p.itvl_max = 320;
+    }
     rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &p, gap_cb, NULL);
     advertising = rc == 0;
     if (rc) ESP_LOGW(TAG, "adv start %d", rc);
@@ -537,4 +584,86 @@ bool ble_link_open_now(void) { return win_open; }
 void ble_link_timing(uint32_t adv_ms, uint32_t max_ms) {
     if (adv_ms >= 300 && adv_ms <= 20000) win_adv_ms = adv_ms;
     if (max_ms >= win_adv_ms && max_ms <= 30000) win_max_ms = max_ms;
+}
+
+/* ---------- SURVEY ---------- */
+
+void ble_session_open(void) {
+    if (!started || session) return;
+    session = true;
+    win_t0 = ms_now();
+    win_fix0 = n_fix;
+    win_conn0 = n_conn;
+    portENTER_CRITICAL(&lock);
+    anchor_n = 0;
+    portEXIT_CRITICAL(&lock);
+    win_open = true;
+    advertise();
+}
+
+void ble_session_close(void) {
+    if (!session) return;
+    ble_scan_stop();
+    ble_link_close();
+    session = false;
+}
+
+void ble_session_poll(void) {
+    static uint32_t last;
+    uint32_t now = ms_now();
+    if (!session || advertising || conn != CONN_NONE || now - last < 1000) return;
+    last = now;
+    advertise();
+}
+
+static int scan_gap_cb(struct ble_gap_event *ev, void *arg) {
+    (void)arg;
+    if (ev->type == BLE_GAP_EVENT_DISC) {
+        const struct ble_gap_disc_desc *d = &ev->disc;
+        ble_adv_cb_t cb = scan_cb;
+        uint8_t a[6];
+        for (int i = 0; i < 6; i++) a[i] = d->addr.val[5 - i];
+        if (cb) cb(a, d->addr.type, d->event_type, d->rssi, d->data, d->length_data);
+    } else if (ev->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        scanning = false;
+    }
+    return 0;
+}
+
+bool ble_scan_start(ble_adv_cb_t cb) {
+    if (!synced) return false;
+    if (scanning) return true;
+    scan_cb = cb;
+    /* passive (nothing transmitted), 50 of every 60 ms, repeats included */
+    struct ble_gap_disc_params p = {.itvl = 0x60, .window = 0x50, .passive = 1, .filter_duplicates = 0};
+    scanning = true;
+    int rc = ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &p, scan_gap_cb, NULL);
+    if (rc) {
+        scanning = false;
+        ESP_LOGW(TAG, "scan start %d", rc);
+    }
+    return rc == 0;
+}
+
+void ble_scan_stop(void) {
+    if (scanning) {
+        int rc = ble_gap_disc_cancel();
+        if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "scan stop %d", rc);
+    }
+    scanning = false;
+    scan_cb = NULL;
+}
+
+bool ble_scanning(void) { return scanning; }
+
+bool ble_take_anchor(ble_anchor_t *a) {
+    portENTER_CRITICAL(&lock);
+    bool have = anchor_n > 0;
+    if (have) {
+        *a = anchor_q[0];
+        anchor_n--;
+        memmove(anchor_q, anchor_q + 1, anchor_n * sizeof(anchor_q[0]));
+    }
+    portEXIT_CRITICAL(&lock);
+    return have;
 }

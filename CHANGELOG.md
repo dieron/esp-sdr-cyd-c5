@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0 (2026-11-28)
+
+* **SURVEY**, a new tool (LIST → TOOLS, docs/survey.md): the Lilka's Wi-Fi /
+  BLE survey app on this board, with 5 GHz added. Passive scans of every
+  channel and of Bluetooth LE, recorded to the SD card in the Lilka's file
+  format; live lists, access points per channel, FIND (hotter / colder with
+  clicks), upload of the sessions to the survey service. Positions from the
+  companion app go to `_gps.csv`.
+* **MENU → WI-FI SETUP**: the system's Wi-Fi network (saved only once it
+  worked), clock and time zone, setting the clock at power-on, and the upload
+  server. WI-FI WATCH uses the same time zone and clock and knows the password.
+* Bluetooth: passive scanning (NimBLE observer), the Lilka sync page's
+  set-time service, a lasting connection while SURVEY is open.
+* `ui_click()`: the speaker, for plugins. USB `survey`.
+* Time servers are asked at once, not after a random 0–5 s.
+* `tools/cyd_token.py`: puts the upload token on the board over USB without
+  showing or storing it on the PC.
+* `cyd_usb.py get`: survives log lines inside a transfer and an interrupted one
+  before it.
+* More DMA-capable RAM free: Wi-Fi and the IP stack use PSRAM where they can, 6
+  instead of 10 Wi-Fi receive buffers, no access point support, and a permanent
+  sector buffer for the card.
+
 ## 0.7.0 (2026-11-21)
 
 * **WI-FI WATCH**, a new tool (LIST → TOOLS, docs/wifi-watch.md): pick a
