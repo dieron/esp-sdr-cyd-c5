@@ -115,7 +115,7 @@ static void test_url(void) {
     sv_url_t u;
     assert(!sv_url_parse("http://192.168.0.10:8096/", &u) && !strcmp(u.host, "192.168.0.10") && u.port == 8096 &&
            !u.path[0]);
-    assert(!sv_url_parse("http://nuc/survey//", &u) && !strcmp(u.path, "/survey") && u.port == 80);
+    assert(!sv_url_parse("http://survey-host/survey//", &u) && !strcmp(u.path, "/survey") && u.port == 80);
     assert(sv_url_parse("https://x", &u) && sv_url_parse("", &u) && sv_url_parse("http://", &u));
     assert(sv_url_parse("http://x:0", &u) && sv_url_parse("http://x:99999", &u) && sv_url_parse("ftp://x", &u));
     assert(sv_tz_minutes(10, 17, 0, 11, 0, 0) == -420);

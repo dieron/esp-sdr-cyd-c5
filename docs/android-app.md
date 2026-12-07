@@ -14,52 +14,51 @@ the app follows it exactly.
 ## Build
 
 Needs JDK 17 and the Android SDK (platform `android-35`, `build-tools;35.0.0`,
-`platform-tools`). On the build PC they are:
-
-* JDK: `C:\Program Files\Microsoft\jdk-17.0.21.21-hotspot` (winget `Microsoft.OpenJDK.17`)
-* SDK: `C:\Android\sdk` (command-line tools from Google; `android/local.properties` points at it)
-
-No Android Studio needed. From Git Bash:
+`platform-tools`). No Android Studio needed: the command-line tools from
+Google are enough. Point Gradle at the SDK with `ANDROID_HOME` or a line in
+`android/local.properties` (git-ignored), for example
+`sdk.dir=C\:/Android/sdk` or `sdk.dir=/home/you/Android/Sdk`.
 
 ```bash
 cd android
-export JAVA_HOME="/c/Program Files/Microsoft/jdk-17.0.21.21-hotspot"
+export JAVA_HOME=/path/to/jdk-17
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
 (or `gradlew.bat` from cmd with `JAVA_HOME` set.)
 
-The project folder is synced by SynologyDrive, so all build output and caches
-go elsewhere (set in `android/gradle.properties`):
-
-| What | Where |
-| --- | --- |
-| build output (`layout.buildDirectory`) | `C:\esp\build\esp-sdr-companion\<module>` |
-| Gradle project cache (`.gradle`) | `C:\esp\build\esp-sdr-companion\.gradle` |
-| Kotlin project cache (`.kotlin`) | `C:\esp\build\esp-sdr-companion\.kotlin` |
-| Gradle user home (downloads, wrapper) | `%USERPROFILE%\.gradle` (default) |
-
-To build somewhere else, change `espsdr.buildRoot` and the two cache
-properties in `gradle.properties` (or remove them for the usual in-tree
-`build/` folders). `local.properties` holds the SDK path of this PC and is
-git-ignored.
-
-The debug APK is at
-`C:\esp\build\esp-sdr-companion\app\outputs\apk\debug\app-debug.apk`.
+The debug APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`.
 Unit tests (FIX encoder, HIT/CMD decoder, hit placement, CSV/GPX/KML) report to
-`C:\esp\build\esp-sdr-companion\app\reports\tests\testDebugUnitTest\index.html`.
+`android/app/build/reports/tests/testDebugUnitTest/index.html`.
+
+To keep build output out of the source tree (if it sits in a synced folder,
+say), add to `local.properties`:
+
+```
+espsdr.buildRoot=C\:/somewhere/esp-sdr-companion
+kotlin.project.persistent.dir=C\:/somewhere/esp-sdr-companion/.kotlin
+```
+
+The APK and test reports then sit under that folder (`app/outputs/...`,
+`app/reports/...`). Gradle's own project cache can move too, with
+`--project-cache-dir <dir>` on the command line.
 
 ## Install
 
-Enable Developer options and USB debugging on the phone, connect it by USB,
-accept the "Allow USB debugging" prompt, then:
+A ready-made debug APK is attached to each
+[release](https://github.com/dieron/esp-sdr-cyd-c5/releases). Allow installing
+apps from your browser or file manager, open the APK and install it.
+
+Or, with your own build: enable Developer options and USB debugging on the
+phone, connect it by USB, accept the "Allow USB debugging" prompt, then:
 
 ```bash
-adb install -r "C:/esp/build/esp-sdr-companion/app/outputs/apk/debug/app-debug.apk"
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The debug build is signed with the debug key of the PC that built it; to
-install a build from another PC, uninstall the old one first.
+Debug builds are signed with the debug key of the PC that built them; to
+switch between builds from different PCs (or the release APK), uninstall the
+old one first. Its log of hits is lost when you do, so export it first.
 
 ## Use
 

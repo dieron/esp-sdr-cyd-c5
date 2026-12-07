@@ -1,7 +1,7 @@
 # Rebuild firmware\esp-sdr-cyd-c5.bin (complete image, flash at 0x0).
 #
-# Builds happen in C:\esp (short path, not on Synology Drive: synced folders
-# corrupt git object stores and long paths break Windows builds). If the
+# Builds happen in C:\esp (short path, not in a cloud-synced folder: syncing
+# corrupts git object stores, and long paths break Windows builds). -Root moves it. If the
 # working copy is missing, this recreates it from the pinned esp-sdr commit
 # and applies patches\esp-sdr-cyd-c5.patch.
 param(

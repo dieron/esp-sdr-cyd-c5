@@ -1,2 +1,6 @@
 # Keep the patch byte-exact so git apply works after a Windows checkout.
 *.patch -text
+# Scripts keep LF everywhere, Windows batch files CRLF.
+*.sh text eol=lf
+gradlew text eol=lf
+*.bat text eol=crlf

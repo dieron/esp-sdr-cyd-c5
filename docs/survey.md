@@ -5,6 +5,11 @@ LIST → TOOLS → **SURVEY**. The Wi-Fi / BLE survey app of the Lilka
 same service takes them, and it adds the **5 GHz** band, which the Lilka's
 ESP32-S3 doesn't have.
 
+The Lilka app and the survey service it uploads to are separate projects and
+are not published. Nothing here needs them: recording, the lists and FIND work
+on the board alone, and the session files are plain CSV. Uploading needs a
+server that takes the requests described under [Upload](#upload).
+
 Receive only: access points are found by *passive* scans (their beacons; no
 probe requests) and Bluetooth LE devices by a *passive* scan (no scan
 requests). The board itself only advertises slowly (every 160–200 ms) so a
@@ -108,6 +113,23 @@ board over USB (`--stdin` takes it from a pipe, e.g. the service's env file).
 Each file is streamed from the card; `NNNN.uploaded` is written last, so a
 broken upload is only sent again. The device ID is the board's Wi-Fi MAC, so
 its session numbers don't clash with the Lilka's.
+
+What the server gets, per session (`<path>` is the path part of the server
+setting, `<device>` the MAC as 12 upper-case hex digits, `<no>` the session
+number):
+
+```
+POST <path>/api/v1/upload/<device>/<no>/wifi       body: NNNN_wifi.csv
+POST <path>/api/v1/upload/<device>/<no>/ble        body: NNNN_ble.csv
+POST <path>/api/v1/upload/<device>/<no>/sync       body: NNNN_sync.csv
+POST <path>/api/v1/upload/<device>/<no>/summary    body: NNNN_summary.csv
+POST <path>/api/v1/upload/<device>/<no>/complete   (empty)
+Authorization: Bearer <token>    Content-Type: text/csv
+```
+
+Any 2xx answer counts as taken; 401 or 403 means a wrong token.
+`lab/sv_upload_check.py` holds a stand-in server with the same paths (to run,
+it needs the service's ingest module).
 
 ## What was left out of the Lilka app
 

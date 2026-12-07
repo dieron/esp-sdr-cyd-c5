@@ -247,7 +247,9 @@ only while a screen needs it: here, SURVEY (clock and upload) and WI-FI WATCH
 
 The board has no GPS. The **ESP-SDR Companion** Android app
 ([docs/android-app.md](docs/android-app.md), source in `android/`) gives it
-position and time over Bluetooth LE, and the board sends back every **hit**:
+position and time over Bluetooth LE (the APK is on the
+[releases page](https://github.com/dieron/esp-sdr-cyd-c5/releases)), and the
+board sends back every **hit**:
 an FPV VIDEO channel cell where it found analog video, an FM carrier or a
 digital-looking signal, and each RADAR once its pulse interval is measured. The app keeps them in its own
 log, shows them on a map (OpenStreetMap) and exports CSV, GPX and KML.
@@ -345,10 +347,13 @@ characters, a note of up to 16 and the tab.
 
 ## Install
 
-The board ships with RockBase's ESP-Claw firmware. Back it up first if you
+Download `esp-sdr-cyd-c5.bin` (and, for the phone link, the companion APK)
+from the [latest release](https://github.com/dieron/esp-sdr-cyd-c5/releases/latest),
+or build it yourself (below). The board ships with RockBase's ESP-Claw firmware. Back it up first if you
 want it back later (16 MB, about 90 s over the native USB port).
 
-With esptool (`pip install esptool`), on the board's native USB port:
+With esptool (`pip install esptool`), on the board's native USB port (`COM12`
+here; use yours, e.g. `/dev/ttyACM0` on Linux):
 
 ```
 esptool --chip esp32c5 -p COM12 read-flash 0 0x1000000 nm-cyd-c5-factory.bin
@@ -388,11 +393,12 @@ app at 0x10000 to keep them.
 
 ## Build
 
-`build.ps1` (Windows, PowerShell) does everything:
+`build.ps1` (Windows, PowerShell) does everything, in `C:\esp` unless you
+pass `-Root <short path>` (keep it short and outside synced folders):
 
 1. Checks out ESP-IDF at `25fe69f9` (6.2-dev, the commit esp-sdr pins) into
-   `C:\esp\idf` if it isn't there, and installs the ESP32-C5 tools.
-2. Clones esp-sdr at `89193f1` into `C:\esp\esp-sdr-c5` and applies
+   `<root>\idf` if it isn't there, and installs the ESP32-C5 tools.
+2. Clones esp-sdr at `89193f1` into `<root>\esp-sdr-c5` and applies
    `patches/esp-sdr-cyd-c5.patch`.
 3. Builds with `-DESP_SDR_CYD=ON` and writes `firmware/esp-sdr-cyd-c5.bin` (the
    complete image for 0x0) and `firmware/esp-sdr-cyd-c5-app.bin` (the app alone,
@@ -410,7 +416,9 @@ idf.py -B build-cyd -DIDF_TARGET=esp32c5 -DSDKCONFIG=build-cyd/sdkconfig \
 
 The video and radar detectors (`fpv_dsp.c`, `rdr_dsp.c`) are plain C with
 host tests: `sh lab/run_fpv_tests.sh <path to main/cyd>` and
-`sh lab/run_rdr_tests.sh <path to main/cyd>` in WSL or Linux (gcc);
+`sh lab/run_rdr_tests.sh <path to main/cyd>` in WSL or Linux (gcc), and
+`sh lab/run_sv_tests.sh` for the survey recorder (`sv_core.c`, read from
+`src/main/cyd` unless `SV_SRC` points elsewhere);
 `lab/fpv_synth.py` makes independent video test signals (numpy, scipy,
 Pillow).
 
