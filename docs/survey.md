@@ -27,7 +27,7 @@ analysis and don't publish them.
 | WIFI | access points heard now, strongest first: name, channel, security, level. Tap one to FIND it |
 | BLE | Bluetooth LE devices heard now: name, or maker (from the company ID) and the end of the address, PUB/RND address, times heard. Tap one to FIND it |
 | CHAN | access points per channel in the last round, 2.4 and 5 GHz. Hollow = not listened to (never "quiet"). Each AP counts on its own channel, not the one it was overheard on |
-| CARD | sessions on the card: TO SEND, SENT, CUT SHORT (no summary: power was lost); SEND one, or UPLOAD ALL |
+| CARD | sessions on the card: TO SEND, SENT, REFUSED (by the service), CUT SHORT (no summary: power was lost); SEND one, or UPLOAD ALL |
 
 The lists and CHAN are live as soon as the tool opens; only START records.
 Devices drop out of the lists after 60 s (Wi-Fi) or 30 s (BLE) unheard and
@@ -127,7 +127,9 @@ POST <path>/api/v1/upload/<device>/<no>/complete   (empty)
 Authorization: Bearer <token>    Content-Type: text/csv
 ```
 
-Any 2xx answer counts as taken; 401 or 403 means a wrong token.
+Any 2xx answer counts as taken; 401 or 403 means a wrong token. 422 (damaged
+file), 400, 413 and 500 count against that one session: UPLOAD ALL goes on with
+the next and names it at the end. Any other answer stops the upload.
 `lab/sv_upload_check.py` holds a stand-in server with the same paths (to run,
 it needs the service's ingest module).
 

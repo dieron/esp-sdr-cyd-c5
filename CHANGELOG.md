@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1 (2026-12-19)
+
+* SURVEY: UPLOAD ALL goes on past a session the service refuses (a damaged
+  file, or one missing on the card) instead of stopping there; one bad session
+  used to hold up every newer one. The result names it (`SENT 5, REFUSED
+  0004`) and the CARD list shows it as REFUSED until the next UPLOAD ALL.
+  A lost connection, a wrong token or a wrong address still stops the upload.
+
 ## 0.8.0 (2026-11-28)
 
 * **SURVEY**, a new tool (LIST → TOOLS, docs/survey.md): the Lilka's Wi-Fi /

@@ -4707,7 +4707,7 @@ index 0000000..3c274ad
 +bool net_import_conf(void);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..7ca7283
+index 0000000..f22bb5f
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
 @@ -0,0 +1,118 @@
@@ -4725,7 +4725,7 @@ index 0000000..7ca7283
 +#include <stddef.h>
 +#include <stdint.h>
 +
-+#define FW_VERSION "0.8.0"
++#define FW_VERSION "0.8.1"
 +
 +#include "sdr_rx.h"
 +
@@ -8894,10 +8894,10 @@ index 0000000..7207456
 +};
 diff --git a/main/cyd/plug_survey.c b/main/cyd/plug_survey.c
 new file mode 100644
-index 0000000..6f44d09
+index 0000000..f413d60
 --- /dev/null
 +++ b/main/cyd/plug_survey.c
-@@ -0,0 +1,1795 @@
+@@ -0,0 +1,1830 @@
 +/* SURVEY: record which Wi-Fi access points and Bluetooth LE devices are around,
 + * and walk to one of them. The Lilka survey app (wifi-ble-scanner) on this
 + * board, with the 5 GHz band added; the session files are the same, so the same
@@ -9098,6 +9098,8 @@ index 0000000..6f44d09
 +    int64_t up_us;
 +    char up_msg[48], up_res[48];
 +    bool up_bad;
++    uint16_t refused[NFILE]; /* sessions the service would not take, since UPLOAD ALL */
++    int nrefused;
 +} sv_t;
 +
 +static sv_t *st;
@@ -9777,6 +9779,25 @@ index 0000000..6f44d09
 +    up_finish(b, true);
 +}
 +
++static bool is_refused(unsigned no) {
++    for (int i = 0; i < st->nrefused; i++)
++        if (st->refused[i] == no) return true;
++    return false;
++}
++
++/* Something is wrong with this one session, not with the link or the service:
++ * UPLOAD ALL goes on with the next, or one bad file would hold up all the rest. */
++static void up_refuse(const char *msg) {
++    if (!is_refused(st->up_no) && st->nrefused < NFILE) st->refused[st->nrefused++] = st->up_no;
++    if (!st->up_all || !is_refused(st->up_no)) {
++        up_fail(msg);
++        return;
++    }
++    ESP_LOGW(TAG, "upload: %04u: %s, going on", st->up_no, msg);
++    up_close();
++    st->up = U_NEXT;
++}
++
 +/* up_no = 0: every complete session not sent yet, oldest first */
 +static void upload_begin(unsigned no) {
 +    if (st->rec != R_OFF) {
@@ -9801,6 +9822,7 @@ index 0000000..6f44d09
 +    st->up_all = no == 0;
 +    st->up_no = (uint16_t)no;
 +    st->up_done_n = 0;
++    if (st->up_all) st->nrefused = 0; /* try them all again */
 +    st->up_res[0] = 0;
 +    snprintf(st->up_msg, sizeof(st->up_msg), "JOINING %.30s", net_ssid());
 +    net_up();
@@ -9837,7 +9859,7 @@ index 0000000..6f44d09
 +        return false;
 +    }
 +    for (int i = st->nfile - 1; i >= 0; i--)
-+        if (st->file[i].complete && !st->file[i].sent) {
++        if (st->file[i].complete && !st->file[i].sent && !is_refused(st->file[i].no)) {
 +            st->up_no = st->file[i].no;
 +            return true;
 +        }
@@ -9855,7 +9877,7 @@ index 0000000..6f44d09
 +        lcd_wait_idle();
 +        st->up_f = stat(p, &sb) ? -1 : open(p, O_RDONLY);
 +        if (st->up_f < 0) {
-+            up_fail("FILE MISSING ON THE CARD");
++            up_refuse("FILE MISSING ON THE CARD");
 +            return false;
 +        }
 +        st->up_size = (uint32_t)sb.st_size;
@@ -9906,8 +9928,13 @@ index 0000000..6f44d09
 +        char b[40];
 +        const char *body = strstr(st->up_buf, "\r\n\r\n");
 +        ESP_LOGW(TAG, "server: %d %.120s", status, body ? body + 4 : "");
++        if (status == 422) {
++            up_refuse("REFUSED, DAMAGED FILE");
++            return;
++        }
 +        snprintf(b, sizeof(b), status ? "SERVER SAID %d" : "NO ANSWER", status);
-+        up_fail(b);
++        if (status == 400 || status == 413 || status == 500) up_refuse(b); /* this session's files */
++        else up_fail(b);
 +        return;
 +    }
 +    if (++st->up_kind <= 4) {
@@ -9962,9 +9989,15 @@ index 0000000..6f44d09
 +    case U_NEXT:
 +        if (!up_pick()) {
 +            char b[48];
-+            if (st->up_done_n) snprintf(b, sizeof(b), "SENT %d SESSION%s", st->up_done_n, st->up_done_n == 1 ? "" : "S");
++            bool bad = st->up_all && st->nrefused;
++            if (bad) {
++                int n = snprintf(b, sizeof(b), "SENT %d, REFUSED", st->up_done_n);
++                for (int i = 0; i < st->nrefused && i < 2; i++)
++                    n += snprintf(b + n, sizeof(b) - n, " %04u", st->refused[i]);
++                if (st->nrefused > 2) snprintf(b + n, sizeof(b) - n, " +%d", st->nrefused - 2);
++            } else if (st->up_done_n) snprintf(b, sizeof(b), "SENT %d SESSION%s", st->up_done_n, st->up_done_n == 1 ? "" : "S");
 +            else snprintf(b, sizeof(b), "NOTHING TO SEND");
-+            up_finish(b, false);
++            up_finish(b, bad);
 +            return;
 +        }
 +        st->up_kind = 0;
@@ -10442,7 +10475,8 @@ index 0000000..6f44d09
 +            ui_rect(6, 104, 314, 120, ui_col.panel, true, ui_col.border);
 +            ui_rect(8, 106, 8 + p * 304 / 100, 118, ui_col.accent, false, 0);
 +        }
-+        snprintf(b, sizeof(b), "%d SENT", st->up_done_n);
++        int n = snprintf(b, sizeof(b), "%d SENT", st->up_done_n);
++        if (st->up_all && st->nrefused) snprintf(b + n, sizeof(b) - n, ", %d REFUSED", st->nrefused);
 +        ui_text(6, 130, 1, ui_col.dim, b);
 +        ui_button(110, STRIP_Y, 210, STRIP_Y + 22, ID_CANCEL, false, "CANCEL");
 +        tabs();
@@ -10468,8 +10502,9 @@ index 0000000..6f44d09
 +        ui_text(8, y + 6, 1, ui_col.text, b);
 +        fmt_size(s, sizeof(s), cur ? -1 : f->bytes);
 +        ui_text(60, y + 6, 1, ui_col.dim, s);
-+        const char *t = cur ? "RECORDING" : f->sent ? "SENT" : f->complete ? "TO SEND" : "CUT SHORT";
-+        ui_text(130, y + 6, 1, cur ? red() : f->sent ? green() : f->complete ? ui_col.text : ui_col.dim, t);
++        bool no = !f->sent && is_refused(f->no);
++        const char *t = cur ? "RECORDING" : f->sent ? "SENT" : no ? "REFUSED" : f->complete ? "TO SEND" : "CUT SHORT";
++        ui_text(130, y + 6, 1, cur || no ? red() : f->sent ? green() : f->complete ? ui_col.text : ui_col.dim, t);
 +        if (f->complete && !cur) ui_button(226, y + 1, 314, y + ROW_H - 1, ID_ROW + r, false, f->sent ? "SEND AGAIN" : "SEND");
 +    }
 +    if (st->card && !st->nfile) ui_text_center(UI_W / 2, 100, 1, ui_col.dim, "NOTHING RECORDED YET");

@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FW_VERSION "0.8.0"
+#define FW_VERSION "0.8.1"
 
 #include "sdr_rx.h"
 
