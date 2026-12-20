@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 (2026-12-19)
+
+* SURVEY uploads the phone's positions too (`NNNN_gps.csv`), so the server can
+  put what was heard on a map. Sessions sent before this show GPS TO SEND, and
+  UPLOAD ALL sends them again; the server already has the rest and only adds
+  the positions. A server that doesn't take positions gets the session as
+  before.
+* A full card is noticed when a session is marked as sent.
+
 ## 0.8.1 (2026-12-19)
 
 * SURVEY: UPLOAD ALL goes on past a session the service refuses (a damaged

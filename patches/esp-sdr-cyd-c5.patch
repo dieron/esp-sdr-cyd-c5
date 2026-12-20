@@ -4707,7 +4707,7 @@ index 0000000..3c274ad
 +bool net_import_conf(void);
 diff --git a/main/cyd/cyd_plugin.h b/main/cyd/cyd_plugin.h
 new file mode 100644
-index 0000000..f22bb5f
+index 0000000..17773d2
 --- /dev/null
 +++ b/main/cyd/cyd_plugin.h
 @@ -0,0 +1,118 @@
@@ -4725,7 +4725,7 @@ index 0000000..f22bb5f
 +#include <stddef.h>
 +#include <stdint.h>
 +
-+#define FW_VERSION "0.8.1"
++#define FW_VERSION "0.9.0"
 +
 +#include "sdr_rx.h"
 +
@@ -8894,10 +8894,10 @@ index 0000000..7207456
 +};
 diff --git a/main/cyd/plug_survey.c b/main/cyd/plug_survey.c
 new file mode 100644
-index 0000000..f413d60
+index 0000000..eeb76a7
 --- /dev/null
 +++ b/main/cyd/plug_survey.c
-@@ -0,0 +1,1830 @@
+@@ -0,0 +1,1855 @@
 +/* SURVEY: record which Wi-Fi access points and Bluetooth LE devices are around,
 + * and walk to one of them. The Lilka survey app (wifi-ble-scanner) on this
 + * board, with the 5 GHz band added; the session files are the same, so the same
@@ -8984,8 +8984,9 @@ index 0000000..f413d60
 +static const char *const mode_name[NMODE] = {"2.4+5G+BLE", "2.4G+BLE", "5G+BLE", "WI-FI ONLY", "BLE ONLY"};
 +enum { K_WIFI, K_BLE, K_SYNC, K_GPS, NSINK };
 +static const char *const sink_name[NSINK] = {"wifi", "ble", "sync", "gps"};
-+/* what the service takes, in order */
-+static const char *const up_kind[4] = {"wifi", "ble", "sync", "summary"};
++/* what the service takes, in order; positions only when there are any */
++enum { U_GPS = 4, U_COMPLETE };
++static const char *const up_kind[U_COMPLETE] = {"wifi", "ble", "sync", "summary", "gps"};
 +
 +static const uint8_t ch5[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116,
 +                              120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
@@ -9017,6 +9018,7 @@ index 0000000..f413d60
 +typedef struct {
 +    uint16_t no;
 +    bool complete, sent;
++    bool gps, gps_sent; /* positions recorded; the service was offered them */
 +    int32_t bytes; /* -1 = not looked up yet */
 +} file_t;
 +#define NFILE 256
@@ -9088,7 +9090,7 @@ index 0000000..f413d60
 +    bool files_ok;
 +    /* upload */
 +    int up, up_file, up_kind, up_sock, up_todo, up_done_n;
-+    bool up_all;
++    bool up_all, up_gps; /* up_gps: this session's positions went along */
 +    uint16_t up_no;
 +    sv_url_t url;
 +    int up_f;
@@ -9726,7 +9728,8 @@ index 0000000..f413d60
 +        int end = 0;
 +        bool csv = sscanf(e->d_name, "%4u_%11[a-z].csv%n", &no, kind, &end) == 2 && end;
 +        bool mark = !csv && sscanf(e->d_name, "%4u.uploaded%n", &no, &end) == 1 && end;
-+        if ((!csv && !mark) || !no) continue;
++        bool gmark = !csv && !mark && sscanf(e->d_name, "%4u.gps_sent%n", &no, &end) == 1 && end;
++        if ((!csv && !mark && !gmark) || !no) continue;
 +        int k;
 +        for (k = 0; k < st->nfile; k++)
 +            if (st->file[k].no == no) break;
@@ -9735,6 +9738,8 @@ index 0000000..f413d60
 +            st->file[st->nfile++] = (file_t){.no = (uint16_t)no, .bytes = -1};
 +        }
 +        if (mark) st->file[k].sent = true;
++        else if (gmark) st->file[k].gps_sent = true;
++        else if (!strcmp(kind, "gps")) st->file[k].gps = true;
 +        else if (!strcmp(kind, "summary")) st->file[k].complete = true;
 +    }
 +    closedir(d);
@@ -9742,12 +9747,18 @@ index 0000000..f413d60
 +    if (st->file_top >= st->nfile) st->file_top = 0;
 +}
 +
++/* Something of it is not at the service yet. Positions count: sessions sent
++ * before 0.9.0 went without theirs. */
++static bool to_send(const file_t *f) {
++    return f->complete && (!f->sent || (f->gps && !f->gps_sent));
++}
++
 +static int32_t file_bytes(unsigned no) {
 +    char p[40];
 +    struct stat sb;
 +    int32_t n = 0;
 +    lcd_wait_idle();
-+    for (int k = 0; k < 4; k++) {
++    for (int k = 0; k < U_COMPLETE; k++) {
 +        snprintf(p, sizeof(p), DIR_PATH "/%04u_%s.csv", no, up_kind[k]);
 +        if (!stat(p, &sb)) n += (int32_t)sb.st_size;
 +    }
@@ -9859,19 +9870,26 @@ index 0000000..f413d60
 +        return false;
 +    }
 +    for (int i = st->nfile - 1; i >= 0; i--)
-+        if (st->file[i].complete && !st->file[i].sent && !is_refused(st->file[i].no)) {
++        if (to_send(&st->file[i]) && !is_refused(st->file[i].no)) {
 +            st->up_no = st->file[i].no;
 +            return true;
 +        }
 +    return false;
 +}
 +
-+/* Open the socket and prepare the request of the current file (kind 4 = complete). */
++/* Open the socket and prepare the request of the current file, or of the finish. */
 +static bool up_request(void) {
 +    char p[40];
 +    uint8_t m[6];
 +    st->up_size = st->up_sent = 0;
-+    if (st->up_kind < 4) {
++    if (st->up_kind == U_GPS) {
++        struct stat sb;
++        snprintf(p, sizeof(p), DIR_PATH "/%04u_gps.csv", st->up_no);
++        lcd_wait_idle();
++        st->up_gps = !stat(p, &sb);
++        if (!st->up_gps) st->up_kind = U_COMPLETE; /* recorded without a phone */
++    }
++    if (st->up_kind < U_COMPLETE) {
 +        struct stat sb;
 +        snprintf(p, sizeof(p), DIR_PATH "/%04u_%s.csv", st->up_no, up_kind[st->up_kind]);
 +        lcd_wait_idle();
@@ -9903,7 +9921,7 @@ index 0000000..f413d60
 +                     "Authorization: Bearer %s\r\nContent-Type: text/csv\r\nContent-Length: %lu\r\n"
 +                     "Connection: close\r\n\r\n",
 +                     st->url.path, m[0], m[1], m[2], m[3], m[4], m[5], st->up_no,
-+                     st->up_kind < 4 ? up_kind[st->up_kind] : "complete", st->url.host, st->url.port, net_token(),
++                     st->up_kind < U_COMPLETE ? up_kind[st->up_kind] : "complete", st->url.host, st->url.port, net_token(),
 +                     (unsigned long)st->up_size);
 +    if (l <= 0 || l >= SINK_FLUSH) {
 +        up_fail("REQUEST TOO LONG");
@@ -9924,6 +9942,11 @@ index 0000000..f413d60
 +        up_fail("TOKEN REFUSED");
 +        return;
 +    }
++    if (st->up_kind == U_GPS && (status == 400 || status == 404 || status == 422)) {
++        /* a service that doesn't take positions; the session itself is fine */
++        ESP_LOGW(TAG, "upload: %04u: the server takes no positions (%d)", st->up_no, status);
++        status = 200;
++    }
 +    if (status < 200 || status >= 300) {
 +        char b[40];
 +        const char *body = strstr(st->up_buf, "\r\n\r\n");
@@ -9937,24 +9960,25 @@ index 0000000..f413d60
 +        else up_fail(b);
 +        return;
 +    }
-+    if (++st->up_kind <= 4) {
++    if (++st->up_kind <= U_COMPLETE) {
 +        if (up_request()) st->up = U_CONNECT;
 +        return;
 +    }
 +    /* the marker last: without it a session is only sent twice, which the service ignores */
 +    char p[40];
-+    snprintf(p, sizeof(p), DIR_PATH "/%04u.uploaded", st->up_no);
-+    lcd_wait_idle();
-+    FILE *f = fopen(p, "w");
 +    const char *body = strstr(st->up_buf, "\r\n\r\n");
-+    if (f) {
-+        fprintf(f, "%s\n", body ? body + 4 : "");
-+        fclose(f);
++    bool ok = true;
++    lcd_wait_idle();
++    for (int k = st->up_gps ? 0 : 1; k < 2; k++) {
++        snprintf(p, sizeof(p), k ? DIR_PATH "/%04u.uploaded" : DIR_PATH "/%04u.gps_sent", st->up_no);
++        FILE *f = fopen(p, "w");
++        if (f) ok = fprintf(f, "%s\n", body ? body + 4 : "") > 0 && ok;
++        ok = f && !fclose(f) && ok;
 +    }
 +    for (int i = 0; i < st->nfile; i++)
-+        if (st->file[i].no == st->up_no) st->file[i].sent = true;
++        if (st->file[i].no == st->up_no) st->file[i].sent = true, st->file[i].gps_sent |= st->up_gps;
 +    st->up_done_n++;
-+    if (!f) { /* it would be picked again for ever */
++    if (!ok) { /* it would be picked again for ever */
 +        up_fail("SENT, BUT NOT MARKED ON THE CARD");
 +        return;
 +    }
@@ -10001,6 +10025,7 @@ index 0000000..f413d60
 +            return;
 +        }
 +        st->up_kind = 0;
++        st->up_gps = false;
 +        if (up_request()) st->up = U_CONNECT;
 +        return;
 +    case U_CONNECT: {
@@ -10020,7 +10045,7 @@ index 0000000..f413d60
 +        return;
 +    }
 +    case U_SEND:
-+        snprintf(st->up_msg, sizeof(st->up_msg), "%04u %s", st->up_no, st->up_kind < 4 ? up_kind[st->up_kind] : "finish");
++        snprintf(st->up_msg, sizeof(st->up_msg), "%04u %s", st->up_no, st->up_kind < U_COMPLETE ? up_kind[st->up_kind] : "finish");
 +        while (now_us() - t0 < STEP_US * 2) {
 +            if (st->up_off == st->up_len) {
 +                if (st->up_sent >= st->up_size) {
@@ -10484,7 +10509,7 @@ index 0000000..f413d60
 +    }
 +    if (!st->files_ok) files_read();
 +    int wait = 0;
-+    for (int i = 0; i < st->nfile; i++) wait += st->file[i].complete && !st->file[i].sent;
++    for (int i = 0; i < st->nfile; i++) wait += to_send(&st->file[i]);
 +    if (!st->card) snprintf(b, sizeof(b), "NO SD CARD");
 +    else snprintf(b, sizeof(b), "%d SESSIONS, %d TO SEND", st->nfile, wait);
 +    ui_text(4, 30, 1, st->card ? ui_col.dim : red(), b);
@@ -10502,10 +10527,10 @@ index 0000000..f413d60
 +        ui_text(8, y + 6, 1, ui_col.text, b);
 +        fmt_size(s, sizeof(s), cur ? -1 : f->bytes);
 +        ui_text(60, y + 6, 1, ui_col.dim, s);
-+        bool no = !f->sent && is_refused(f->no);
-+        const char *t = cur ? "RECORDING" : f->sent ? "SENT" : no ? "REFUSED" : f->complete ? "TO SEND" : "CUT SHORT";
-+        ui_text(130, y + 6, 1, cur || no ? red() : f->sent ? green() : f->complete ? ui_col.text : ui_col.dim, t);
-+        if (f->complete && !cur) ui_button(226, y + 1, 314, y + ROW_H - 1, ID_ROW + r, false, f->sent ? "SEND AGAIN" : "SEND");
++        bool no = to_send(f) && is_refused(f->no), all = f->sent && !to_send(f);
++        const char *t = cur ? "RECORDING" : all ? "SENT" : no ? "REFUSED" : f->sent ? "GPS TO SEND" : f->complete ? "TO SEND" : "CUT SHORT";
++        ui_text(130, y + 6, 1, cur || no ? red() : all ? green() : f->complete ? ui_col.text : ui_col.dim, t);
++        if (f->complete && !cur) ui_button(226, y + 1, 314, y + ROW_H - 1, ID_ROW + r, false, all ? "SEND AGAIN" : "SEND");
 +    }
 +    if (st->card && !st->nfile) ui_text_center(UI_W / 2, 100, 1, ui_col.dim, "NOTHING RECORDED YET");
 +    ui_button(2, STRIP_Y, 78, STRIP_Y + 22, ID_PREV, false, "NEWER");

@@ -27,7 +27,7 @@ analysis and don't publish them.
 | WIFI | access points heard now, strongest first: name, channel, security, level. Tap one to FIND it |
 | BLE | Bluetooth LE devices heard now: name, or maker (from the company ID) and the end of the address, PUB/RND address, times heard. Tap one to FIND it |
 | CHAN | access points per channel in the last round, 2.4 and 5 GHz. Hollow = not listened to (never "quiet"). Each AP counts on its own channel, not the one it was overheard on |
-| CARD | sessions on the card: TO SEND, SENT, REFUSED (by the service), CUT SHORT (no summary: power was lost); SEND one, or UPLOAD ALL |
+| CARD | sessions on the card: TO SEND, SENT, GPS TO SEND (sent without its positions), REFUSED (by the service), CUT SHORT (no summary: power was lost); SEND one, or UPLOAD ALL |
 
 The lists and CHAN are live as soon as the tool opens; only START records.
 Devices drop out of the lists after 60 s (Wi-Fi) or 30 s (BLE) unheard and
@@ -70,10 +70,11 @@ recording waits until BACK.
 | `_ble.csv` | `boot_micros,mac,addr_type,name,rssi,adv_type,company_id` |
 | `_sync.csv` | `boot_micros,epoch_ms,tz_offset_min,source` |
 | `_summary.csv` | `kind,id,label,first_boot_micros,last_boot_micros,count,rssi_max,rssi_min,channel,addr_type,auth,company_id` |
-| `_gps.csv` | `boot_micros,utc,lat,lon,alt_m,acc_m`, only with a phone; stays on the card, the service doesn't take it |
+| `_gps.csv` | `boot_micros,utc,lat,lon,alt_m,acc_m`, only with a phone |
 | `NNNN.uploaded` | the service has it |
+| `NNNN.gps_sent` | the service was sent its positions |
 
-The first four are exactly the Lilka's (the service checks the headers).
+Except for `_gps.csv`, they are exactly the Lilka's (the service checks the headers).
 Numbers come from NVS and skip any session already on the card. Rows wait in
 PSRAM and are appended every 3 s, with the file closed in between, so a power
 cut costs a few seconds; but only STOP writes the summary (first as `.tmp`),
@@ -123,13 +124,20 @@ POST <path>/api/v1/upload/<device>/<no>/wifi       body: NNNN_wifi.csv
 POST <path>/api/v1/upload/<device>/<no>/ble        body: NNNN_ble.csv
 POST <path>/api/v1/upload/<device>/<no>/sync       body: NNNN_sync.csv
 POST <path>/api/v1/upload/<device>/<no>/summary    body: NNNN_summary.csv
+POST <path>/api/v1/upload/<device>/<no>/gps        body: NNNN_gps.csv, if there is one
 POST <path>/api/v1/upload/<device>/<no>/complete   (empty)
 Authorization: Bearer <token>    Content-Type: text/csv
 ```
 
 Any 2xx answer counts as taken; 401 or 403 means a wrong token. 422 (damaged
 file), 400, 413 and 500 count against that one session: UPLOAD ALL goes on with
-the next and names it at the end. Any other answer stops the upload.
+the next and names it at the end. Any other answer stops the upload. For `gps`
+alone, 400, 404 and 422 mean the server has no use for positions, and the rest
+goes on.
+
+The positions are everywhere the recording went, home included, and go to the
+server over plain HTTP. To keep them on the card, record without the phone
+connected or delete `NNNN_gps.csv` before uploading.
 `lab/sv_upload_check.py` holds a stand-in server with the same paths (to run,
 it needs the service's ingest module).
 
